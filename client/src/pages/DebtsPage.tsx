@@ -226,21 +226,27 @@ export function DebtsPage() {
       {/* Filter Bar */}
       <div className="flex items-center justify-between">
         <div className="flex items-center gap-1 p-0.5 rounded-lg bg-[var(--bg-surface)] border border-[var(--border-subtle)]">
-          {(['active', 'settled', 'all'] as const).map((tab) => (
-            <button
-              key={tab}
-              type="button"
-              onClick={() => setStatusFilter(tab)}
-              className={cn(
-                'px-3 py-1 text-xs font-medium rounded-md capitalize cursor-pointer transition-colors',
-                statusFilter === tab
-                  ? 'bg-[var(--bg-elevated)] text-[var(--text-primary)]'
-                  : 'text-[var(--text-muted)] hover:text-[var(--text-primary)]'
-              )}
-            >
-              {tab}
-            </button>
-          ))}
+          {(['active', 'settled', 'all'] as const).map((tab) => {
+            const count =
+              tab === 'all'
+                ? debts.length
+                : debts.filter((d) => d.status === tab).length;
+            return (
+              <button
+                key={tab}
+                type="button"
+                onClick={() => setStatusFilter(tab)}
+                className={cn(
+                  'px-3 py-1 text-xs font-medium rounded-md capitalize cursor-pointer transition-colors tabular-nums',
+                  statusFilter === tab
+                    ? 'bg-[var(--bg-elevated)] text-[var(--text-primary)]'
+                    : 'text-[var(--text-muted)] hover:text-[var(--text-primary)]'
+                )}
+              >
+                {tab} ({count})
+              </button>
+            );
+          })}
         </div>
 
         <span className="text-xs text-[var(--text-muted)] tabular-nums">

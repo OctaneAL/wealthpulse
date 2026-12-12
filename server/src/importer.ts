@@ -104,6 +104,8 @@ export interface MappedImportPayload {
     duplicatesMerged: number;
     orphanedBalancesSkipped: number;
     balancesImported: number;
+    activeDebtsImported: number;
+    settledDebtsImported: number;
     pkoLinkedAccountName: string | null;
   };
 }
@@ -193,6 +195,179 @@ function extractRawFxRates(data: Record<string, unknown>): FxRates | null {
   const uah = Number(obj.UAH ?? obj.uah);
   const normalized = { USD: 1 as const, PLN: pln, EUR: eur, UAH: uah };
   return isValidFxRates(normalized) ? normalized : null;
+}
+
+const SETTLED_STATUS_KEYWORDS = new Set([
+  'settled',
+  'paid',
+  'paidoff',
+  'paid_off',
+  'paid off',
+  'payed',
+  'repaid',
+  'returned',
+  'resolved',
+  'completed',
+  'complete',
+  'accomplished',
+  'closed',
+  'done',
+  'finished',
+  'archived',
+  'inactive',
+  'cleared',
+  'forgiven',
+  'cancelled',
+  'canceled',
+  'rozliczone',
+  'rozliczony',
+  'spłacone',
+  'splacone',
+  'spłacony',
+  'splacony',
+  'zwrócone',
+  'zwrocone',
+  'opłacone',
+  'oplacone',
+  'zakończone',
+  'zakonczone',
+  'zamknięte',
+  'zamkniete',
+  'погашено',
+  'повернуто',
+  'закрито',
+  'оплачено',
+  'виконано',
+  'розраховано',
+]);
+
+const POSITIVE_SETTLED_KEY_RE =
+  /^(is|was|hasbeen|already)?(settled|paid|paidoff|payed|repaid|returned|resolved|completed|complete|accomplished|done|finished|closed|cleared|archived|forgiven|settledback|paidback)$/;
+
+const INVERTED_ACTIVE_KEY_RE = /^(is)?(active|open|pending|unpaid|outstanding)$/;
+
+const SETTLED_DATE_KEY_RE =
+  /^((settled|paid|payed|repaid|returned|resolved|completed|accomplished|closed|archived|cleared)(at|date|on|time|timestamp)|date(settled|paid|payed|repaid|returned|resolved|completed|accomplished|closed|archived))$/;
+
+function parseTruthyFlag(val: unknown): boolean | null {
+  if (val === undefined || val === null) return null;
+  if (typeof val === 'boolean') return val;
+  if (typeof val === 'number') return Number.isFinite(val) ? val !== 0 : null;
+  if (typeof val === 'string') {
+    const s = val.trim().toLowerCase();
+    if (!s) return null;
+    if (['true', '1', 'yes', 'y', 'settled', 'paid'].includes(s)) return true;
+    if (['false', '0', 'no', 'n', 'active', 'unpaid'].includes(s)) return false;
+    if (normalizeToDateString(val) !== null) return true;
+    return null;
+  }
+  if (typeof val === 'object') {
+    if (normalizeToDateString(val) !== null) return true;
+  }
+  return null;
+}
+
+export function resolveFirestoreDebtStatus(
+  data: Record<string, unknown>,
+  effectiveAmount: number,
+  rawPrimaryAmount: number | null
+): DebtStatus {
+  // If primary `amount` was zeroed out while `originalAmount` / `initialAmount` held the historical principal
+  if (rawPrimaryAmount === 0 && Math.abs(effectiveAmount) > 0) {
+    return 'settled';
+  }
+
+  let hasExplicitFalseSettledFlag = false;
+  let hasSettlementTimestamp = false;
+
+  for (const [rawKey, val] of Object.entries(data)) {
+    const keyNorm = rawKey.replace(/[_-\s]/g, '').toLowerCase();
+
+    // 1. Explicit status / state string (case-insensitive)
+    if (['status', 'state', 'debtstatus', 'settlementstatus', 'stage'].includes(keyNorm)) {
+      if (typeof val === 'string') {
+        const normVal = val.trim().toLowerCase();
+        if (SETTLED_STATUS_KEYWORDS.has(normVal)) {
+          return 'settled';
+        }
+      }
+    }
+
+    // 2. Positive settled/paid/returned/resolved/completed/archived flags
+    if (POSITIVE_SETTLED_KEY_RE.test(keyNorm)) {
+      const flag = parseTruthyFlag(val);
+      if (flag === true) return 'settled';
+      if (flag === false) hasExplicitFalseSettledFlag = true;
+    }
+
+    // 3. Inverted active/open/pending/unpaid flags (e.g. isActive: false, active: false)
+    if (INVERTED_ACTIVE_KEY_RE.test(keyNorm)) {
+      const flag = parseTruthyFlag(val);
+      if (flag === false) return 'settled';
+    }
+
+    // 4. Remaining / paid balance fields
+    if (
+      [
+        'remainingamount',
+        'remaining',
+        'amountleft',
+        'lefttopay',
+        'unpaidamount',
+        'balanceleft',
+      ].includes(keyNorm)
+    ) {
+      const rem = parseFiniteMoney(val);
+      if (rem !== null && Math.abs(rem) < 0.005 && Math.abs(effectiveAmount) > 0) {
+        return 'settled';
+      }
+    }
+
+    if (
+      ['paidamount', 'payedamount', 'settledamount', 'repaidamount', 'returnedamount'].includes(
+        keyNorm
+      )
+    ) {
+      const paidNum = parseFiniteMoney(val);
+      if (
+        paidNum !== null &&
+        Math.abs(effectiveAmount) > 0 &&
+        Math.abs(paidNum) >= Math.abs(effectiveAmount) - 0.005
+      ) {
+        return 'settled';
+      }
+    }
+
+    // 5. Settlement date / timestamp fields (e.g. settledDate, settledAt, paidDate, paidAt)
+    if (SETTLED_DATE_KEY_RE.test(keyNorm)) {
+      if (
+        val !== null &&
+        val !== undefined &&
+        val !== '' &&
+        val !== false &&
+        val !== 0 &&
+        (normalizeToDateString(val) !== null || (typeof val === 'string' && val.trim().length > 0))
+      ) {
+        hasSettlementTimestamp = true;
+      }
+    }
+  }
+
+  if (hasSettlementTimestamp && !hasExplicitFalseSettledFlag) {
+    return 'settled';
+  }
+
+  // 6. Nested settlement object if present
+  if (data.settlement && typeof data.settlement === 'object') {
+    const nested = resolveFirestoreDebtStatus(
+      data.settlement as Record<string, unknown>,
+      effectiveAmount,
+      null
+    );
+    if (nested === 'settled') return 'settled';
+  }
+
+  return 'active';
 }
 
 /**
@@ -429,40 +604,78 @@ export function mapFirestoreRawToEntities(
   // 3. Map Debts
   const mappedDebts: MappedDebtRow[] = [];
   const seenDebtIds = new Set<string>();
+  let activeDebtsImported = 0;
+  let settledDebtsImported = 0;
 
   for (const doc of raw.debts) {
     const id = String(doc.id || doc.data.id || '').trim();
     if (!id || seenDebtIds.has(id)) continue;
     seenDebtIds.add(id);
 
-    const rawAmount = parseFiniteMoney(doc.data.amount ?? doc.data.value);
-    if (rawAmount === null || rawAmount === 0) continue;
+    const rawPrimaryAmount = parseFiniteMoney(doc.data.amount ?? doc.data.value);
+    const fallbackHistoricalAmount = parseFiniteMoney(
+      doc.data.originalAmount ??
+        doc.data.original_amount ??
+        doc.data.initialAmount ??
+        doc.data.initial_amount ??
+        doc.data.totalAmount ??
+        doc.data.total_amount
+    );
+    const effectiveRawAmount =
+      rawPrimaryAmount !== null && rawPrimaryAmount !== 0
+        ? rawPrimaryAmount
+        : fallbackHistoricalAmount;
 
-    const dirRaw = String(doc.data.type ?? doc.data.direction ?? '').trim().toLowerCase();
-    let signedAmount = rawAmount;
+    if (effectiveRawAmount === null || effectiveRawAmount === 0) continue;
+
+    const dirRaw = String(
+      doc.data.type ?? doc.data.direction ?? doc.data.kind ?? ''
+    )
+      .trim()
+      .toLowerCase();
+    let signedAmount = effectiveRawAmount;
     if (
       signedAmount > 0 &&
-      ['i_owe', 'iowe', 'owe', 'borrowed', 'payable', 'liability', 'outgoing_debt'].includes(
-        dirRaw
-      )
+      [
+        'i_owe',
+        'iowe',
+        'i owe',
+        'owe',
+        'borrowed',
+        'borrow',
+        'payable',
+        'liability',
+        'outgoing_debt',
+        'debt',
+        'my_debt',
+      ].includes(dirRaw)
     ) {
       signedAmount = -Math.abs(signedAmount);
     }
 
     const personName = String(
-      doc.data.personName ?? doc.data.person ?? doc.data.counterparty ?? doc.data.name ?? 'Unknown'
+      doc.data.personName ??
+        doc.data.person_name ??
+        doc.data.person ??
+        doc.data.counterparty ??
+        doc.data.who ??
+        doc.data.name ??
+        'Unknown'
     ).trim();
     const currency = normalizeCurrency(doc.data.currency, baseCurrency);
     const reason = String(
       doc.data.reason ?? doc.data.description ?? doc.data.title ?? doc.data.note ?? ''
     ).trim();
     const date =
-      normalizeToDateString(doc.data.date ?? doc.data.createdAt) ?? fallbackToday;
-    const isSettled =
-      doc.data.status === 'settled' ||
-      doc.data.isSettled === true ||
-      doc.data.settled === true ||
-      doc.data.isPaid === true;
+      normalizeToDateString(doc.data.date ?? doc.data.createdAt ?? doc.data.created_at) ??
+      fallbackToday;
+    const status = resolveFirestoreDebtStatus(doc.data, effectiveRawAmount, rawPrimaryAmount);
+
+    if (status === 'settled') {
+      settledDebtsImported++;
+    } else {
+      activeDebtsImported++;
+    }
 
     mappedDebts.push({
       id,
@@ -471,7 +684,7 @@ export function mapFirestoreRawToEntities(
       currency,
       reason,
       date,
-      status: isSettled ? 'settled' : 'active',
+      status,
     });
   }
 
@@ -534,6 +747,8 @@ export function mapFirestoreRawToEntities(
       duplicatesMerged,
       orphanedBalancesSkipped,
       balancesImported,
+      activeDebtsImported,
+      settledDebtsImported,
       pkoLinkedAccountName,
     },
   };
@@ -672,6 +887,8 @@ export async function persistImportedEntities(
     duplicatesMerged: mapped.stats.duplicatesMerged,
     orphanedBalancesSkipped: mapped.stats.orphanedBalancesSkipped,
     debtsImported: mapped.debts.length,
+    activeDebtsImported: mapped.stats.activeDebtsImported,
+    settledDebtsImported: mapped.stats.settledDebtsImported,
     milestonesImported: mapped.milestones.length,
     baseCurrency: mapped.baseCurrency,
     pkoLinkedAccountName: mapped.stats.pkoLinkedAccountName,
@@ -751,7 +968,10 @@ async function readCollectionForUser(
         : [];
 
     for (const doc of matchingRoot) {
-      if (!byId.has(doc.id)) {
+      const existing = byId.get(doc.id);
+      if (!existing) {
+        byId.set(doc.id, doc);
+      } else if (extractTimestampOrder(doc.data) > extractTimestampOrder(existing.data)) {
         byId.set(doc.id, doc);
       }
     }
@@ -791,5 +1011,15 @@ export async function runFirestoreImport(
   };
 
   const mapped = mapFirestoreRawToEntities(rawPayload);
+
+  if (debtsDocs.length > 0) {
+    const debtFieldKeys = Array.from(
+      new Set(debtsDocs.flatMap((d) => Object.keys(d.data)))
+    ).sort();
+    console.log(
+      `[importer] Mapped ${mapped.debts.length} debts (${mapped.stats.activeDebtsImported} active, ${mapped.stats.settledDebtsImported} settled). Firestore debt keys: ${debtFieldKeys.join(', ')}`
+    );
+  }
+
   return persistImportedEntities(db, mapped);
 }

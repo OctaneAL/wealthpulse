@@ -386,7 +386,15 @@ export function SettingsPage() {
                 <div>Balances: <strong>{importSummary.balancesImported}</strong></div>
                 <div>Deduped Days: <strong>{importSummary.duplicatesMerged}</strong></div>
                 <div>Orphans Skipped: <strong>{importSummary.orphanedBalancesSkipped}</strong></div>
-                <div>Debts: <strong>{importSummary.debtsImported}</strong></div>
+                <div>
+                  Debts:{' '}
+                  <strong>
+                    {importSummary.debtsImported}
+                  </strong>{' '}
+                  <span className="text-[var(--text-muted)]">
+                    ({importSummary.activeDebtsImported} active, {importSummary.settledDebtsImported} settled)
+                  </span>
+                </div>
                 <div>Milestones: <strong>{importSummary.milestonesImported}</strong></div>
                 <div>Base Cur: <strong>{importSummary.baseCurrency}</strong></div>
               </div>

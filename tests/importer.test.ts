@@ -108,7 +108,6 @@ describe('Firestore -> PostgreSQL Idempotent Mapper', () => {
     const snap = mapped.snapshots[0];
     expect(snap.id).toBe('2025-03-15');
     expect(snap.date).toBe('2025-03-15');
-    // Preserves note from older same-day doc when newer doc omitted note
     expect(snap.note).toBe('Initial March log');
 
     const balancesObj = Object.fromEntries(snap.balances.map((b) => [b.accountId, b.balance]));
@@ -119,9 +118,67 @@ describe('Firestore -> PostgreSQL Idempotent Mapper', () => {
     });
     expect(balancesObj['orphaned-deleted-cat']).toBeUndefined();
 
-    // Directional debt ('i_owe') normalized to negative numeric
     expect(mapped.debts[0].amount).toBe('-450.00');
     expect(mapped.debts[0].date).toBe('2025-03-10');
+    expect(mapped.debts[0].status).toBe('active');
+    expect(mapped.stats.activeDebtsImported).toBe(1);
+    expect(mapped.stats.settledDebtsImported).toBe(0);
+  });
+
+  it('accurately preserves active vs settled debt statuses across all legacy Firestore representations', () => {
+    const payload: FirestoreRawPayload = {
+      userDoc: { baseCurrency: 'PLN' },
+      categories: [],
+      snapshots: [],
+      milestones: [],
+      debts: [
+        { id: 'd-active-plain', data: { person: 'Anna', amount: 200 } },
+        { id: 'd-active-flag', data: { person: 'Anna', amount: 200, isActive: true, paid: false } },
+        {
+          id: 'd-reopened',
+          data: { person: 'Anna', amount: 200, isSettled: false, settledDate: '2025-04-01' },
+        },
+        { id: 'd-status-upper', data: { person: 'Piotr', amount: 300, status: 'Settled' } },
+        { id: 'd-status-paid', data: { person: 'Piotr', amount: 300, status: 'PAID' } },
+        { id: 'd-paid-bool', data: { person: 'Piotr', amount: 150, paid: true } },
+        { id: 'd-payed-typo', data: { person: 'Piotr', amount: 150, isPayed: true } },
+        { id: 'd-returned', data: { person: 'Piotr', amount: 120, isReturned: true } },
+        { id: 'd-resolved', data: { person: 'Piotr', amount: 120, resolved: true } },
+        { id: 'd-inactive', data: { person: 'Marek', amount: 500, isActive: false } },
+        { id: 'd-active-false', data: { person: 'Marek', amount: 500, active: false } },
+        { id: 'd-settled-date', data: { person: 'Marek', amount: 400, settledDate: '2025-06-10' } },
+        {
+          id: 'd-paid-ts',
+          data: { person: 'Marek', amount: 400, paidAt: { _seconds: 1_735_689_600 } },
+        },
+        { id: 'd-rem-zero', data: { person: 'Ola', amount: 250, remainingAmount: 0 } },
+        { id: 'd-orig-zeroed', data: { person: 'Ola', amount: 0, originalAmount: 350 } },
+      ],
+    };
+
+    const mapped = mapFirestoreRawToEntities(payload, '2026-12-12');
+    const byId = Object.fromEntries(mapped.debts.map((d) => [d.id, d.status]));
+
+    expect(byId).toEqual({
+      'd-active-plain': 'active',
+      'd-active-flag': 'active',
+      'd-reopened': 'active',
+      'd-status-upper': 'settled',
+      'd-status-paid': 'settled',
+      'd-paid-bool': 'settled',
+      'd-payed-typo': 'settled',
+      'd-returned': 'settled',
+      'd-resolved': 'settled',
+      'd-inactive': 'settled',
+      'd-active-false': 'settled',
+      'd-settled-date': 'settled',
+      'd-paid-ts': 'settled',
+      'd-rem-zero': 'settled',
+      'd-orig-zeroed': 'settled',
+    });
+
+    expect(mapped.stats.activeDebtsImported).toBe(3);
+    expect(mapped.stats.settledDebtsImported).toBe(12);
   });
 
   it('is strictly idempotent across repeated invocations', () => {

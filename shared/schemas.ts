@@ -171,6 +171,8 @@ export interface FirestoreImportSummary {
   duplicatesMerged: number;
   orphanedBalancesSkipped: number;
   debtsImported: number;
+  activeDebtsImported: number;
+  settledDebtsImported: number;
   milestonesImported: number;
   baseCurrency: Currency;
   pkoLinkedAccountName: string | null;

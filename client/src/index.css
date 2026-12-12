@@ -1,0 +1,146 @@
+@import "tailwindcss";
+
+:root {
+  --bg-canvas: #f6f8fa;
+  --bg-surface: #ffffff;
+  --bg-elevated: #f1f4f8;
+  --bg-hover: #eaeef4;
+  --bg-muted: #e2e8f0;
+  --border-subtle: rgba(15, 23, 42, 0.08);
+  --border-strong: rgba(15, 23, 42, 0.16);
+  --text-primary: #0f172a;
+  --text-secondary: #475569;
+  --text-muted: #64748b;
+
+  --accent-primary: #059669;
+  --accent-primary-soft: rgba(5, 150, 105, 0.12);
+  --pillar-liquid: #0284c7;
+  --pillar-investment: #d97706;
+  --pillar-blocked: #64748b;
+  --positive: #059669;
+  --positive-soft: rgba(5, 150, 105, 0.12);
+  --negative: #e11d48;
+  --negative-soft: rgba(225, 29, 72, 0.12);
+  --fx-accent: #0891b2;
+  --fx-soft: rgba(8, 145, 178, 0.12);
+  --chart-grid: rgba(15, 23, 42, 0.07);
+  --chart-axis: #64748b;
+  --shadow-card: 0 1px 2px rgba(15, 23, 42, 0.04), 0 4px 12px rgba(15, 23, 42, 0.03);
+}
+
+html.dark {
+  --bg-canvas: #090b0f;
+  --bg-surface: #10131a;
+  --bg-elevated: #161b24;
+  --bg-hover: #1c222d;
+  --bg-muted: #242c3a;
+  --border-subtle: rgba(255, 255, 255, 0.075);
+  --border-strong: rgba(255, 255, 255, 0.15);
+  --text-primary: #f1f5f9;
+  --text-secondary: #94a3b8;
+  --text-muted: #64748b;
+
+  --accent-primary: #10b981;
+  --accent-primary-soft: rgba(16, 185, 129, 0.14);
+  --pillar-liquid: #38bdf8;
+  --pillar-investment: #fbbf24;
+  --pillar-blocked: #94a3b8;
+  --positive: #34d399;
+  --positive-soft: rgba(52, 211, 153, 0.14);
+  --negative: #fb7185;
+  --negative-soft: rgba(251, 113, 133, 0.14);
+  --fx-accent: #22d3ee;
+  --fx-soft: rgba(34, 211, 238, 0.13);
+  --chart-grid: rgba(255, 255, 255, 0.06);
+  --chart-axis: #64748b;
+  --shadow-card: 0 1px 2px rgba(0, 0, 0, 0.35), 0 8px 24px rgba(0, 0, 0, 0.22);
+}
+
+* {
+  box-sizing: border-box;
+}
+
+html,
+body {
+  margin: 0;
+  padding: 0;
+  background-color: var(--bg-canvas);
+  color: var(--text-primary);
+  font-family: 'Inter', -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, sans-serif;
+  -webkit-font-smoothing: antialiased;
+  -moz-osx-font-smoothing: grayscale;
+}
+
+/* Enforce tabular numbers on all numeric surfaces, inputs, tables, badges, and KPIs */
+.tabular-nums,
+input,
+table,
+td,
+th,
+kbd,
+.recharts-cartesian-axis-tick-value,
+.recharts-tooltip-wrapper {
+  font-variant-numeric: tabular-nums;
+  font-feature-settings: "tnum" 1, "cv05" 1;
+}
+
+.font-mono-num {
+  font-family: 'JetBrains Mono', ui-monospace, SFMono-Regular, Menlo, monospace;
+  font-variant-numeric: tabular-nums;
+}
+
+.wp-card {
+  background-color: var(--bg-surface);
+  border: 1px solid var(--border-subtle);
+  box-shadow: var(--shadow-card);
+  border-radius: 12px;
+}
+
+.wp-panel {
+  background-color: var(--bg-elevated);
+  border: 1px solid var(--border-subtle);
+  border-radius: 10px;
+}
+
+.wp-input {
+  background-color: var(--bg-elevated);
+  border: 1px solid var(--border-subtle);
+  color: var(--text-primary);
+  border-radius: 8px;
+  transition: border-color 140ms ease, background-color 140ms ease, box-shadow 140ms ease;
+}
+
+.wp-input:focus {
+  outline: none;
+  border-color: var(--accent-primary);
+  box-shadow: 0 0 0 2px var(--accent-primary-soft);
+}
+
+.privacy-blur {
+  filter: blur(7px);
+  user-select: none;
+  transition: filter 160ms ease;
+}
+
+/* Custom subtle scrollbars */
+::-webkit-scrollbar {
+  width: 7px;
+  height: 7px;
+}
+
+::-webkit-scrollbar-track {
+  background: transparent;
+}
+
+::-webkit-scrollbar-thumb {
+  background: var(--border-strong);
+  border-radius: 9999px;
+}
+
+/* react-day-picker theme alignment */
+.wp-daypicker {
+  --rdp-accent-color: var(--accent-primary);
+  --rdp-accent-background-color: var(--accent-primary-soft);
+  color: var(--text-primary);
+  font-variant-numeric: tabular-nums;
+}

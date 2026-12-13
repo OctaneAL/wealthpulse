@@ -601,11 +601,19 @@ export function mapFirestoreRawToEntities(
       };
     });
 
-  // 3. Map Debts
-  const mappedDebts: MappedDebtRow[] = [];
+  // 3. Map Debts (supports both explicit per-doc settled flags AND v1 running-ledger zero-balance checkpoints)
+  const SETTLEMENT_REASON_RE =
+    /\b(settlement|settle|paid\s*back|payback|returned\s*debt|returned|repaid|rozliczenie|rozliczono|spłata|splata|zwrot|погашено|повернуто|розрахунок)\b/i;
+
+  interface IntermediateDebt {
+    row: MappedDebtRow;
+    cents: number;
+    orderTs: number;
+    isSettlementReason: boolean;
+  }
+
+  const intermediateDebts: IntermediateDebt[] = [];
   const seenDebtIds = new Set<string>();
-  let activeDebtsImported = 0;
-  let settledDebtsImported = 0;
 
   for (const doc of raw.debts) {
     const id = String(doc.id || doc.data.id || '').trim();
@@ -669,23 +677,136 @@ export function mapFirestoreRawToEntities(
     const date =
       normalizeToDateString(doc.data.date ?? doc.data.createdAt ?? doc.data.created_at) ??
       fallbackToday;
-    const status = resolveFirestoreDebtStatus(doc.data, effectiveRawAmount, rawPrimaryAmount);
+    const explicitStatus = resolveFirestoreDebtStatus(
+      doc.data,
+      effectiveRawAmount,
+      rawPrimaryAmount
+    );
 
-    if (status === 'settled') {
-      settledDebtsImported++;
-    } else {
-      activeDebtsImported++;
-    }
-
-    mappedDebts.push({
+    const row: MappedDebtRow = {
       id,
       personName: personName || 'Unknown',
       amount: signedAmount.toFixed(2),
       currency,
       reason,
       date,
-      status,
+      status: explicitStatus,
+    };
+
+    intermediateDebts.push({
+      row,
+      cents: Math.round(signedAmount * 100),
+      orderTs: extractTimestampOrder(doc.data),
+      isSettlementReason: SETTLEMENT_REASON_RE.test(reason),
     });
+  }
+
+  // Chronological running-ledger zero-balance checkpoint inference per (person, currency):
+  // In v1 Firebase, settling a person's tab added an offsetting "Settlement" / "paid back" row
+  // without toggling `status` on prior documents. Whenever a person's chronological running sum
+  // hits 0.00, every entry up to that zero-balance checkpoint has been settled in full.
+  const activeGroups = new Map<string, IntermediateDebt[]>();
+  for (const item of intermediateDebts) {
+    if (item.row.status === 'settled') continue;
+    const key = `${item.row.personName.trim().toLowerCase()}|${item.row.currency}`;
+    let list = activeGroups.get(key);
+    if (!list) {
+      list = [];
+      activeGroups.set(key, list);
+    }
+    list.push(item);
+  }
+
+  for (const groupItems of activeGroups.values()) {
+    const byDate = new Map<string, IntermediateDebt[]>();
+    for (const item of groupItems) {
+      let bucket = byDate.get(item.row.date);
+      if (!bucket) {
+        bucket = [];
+        byDate.set(item.row.date, bucket);
+      }
+      bucket.push(item);
+    }
+
+    const sortedDates = Array.from(byDate.keys()).sort((a, b) => a.localeCompare(b));
+    const orderedTimeline: IntermediateDebt[] = [];
+    let runningCents = 0;
+    let lastZeroIndex = -1;
+
+    for (const dateKey of sortedDates) {
+      const dayItems = byDate.get(dateKey)!;
+      const daySumCents = dayItems.reduce((sum, x) => sum + x.cents, 0);
+
+      // 1. If all entries on this calendar day bring the person's running balance to 0.00,
+      //    every entry up through the end of this day is settled (e.g. lunch + evening settlement).
+      if (runningCents + daySumCents === 0) {
+        const orderedDay = [...dayItems].sort(
+          (a, b) =>
+            Number(a.isSettlementReason) - Number(b.isSettlementReason) ||
+            a.orderTs - b.orderTs
+        );
+        for (const it of orderedDay) {
+          orderedTimeline.push(it);
+          runningCents += it.cents;
+        }
+        lastZeroIndex = orderedTimeline.length - 1;
+        continue;
+      }
+
+      // 2. If a prior balance existed and settlement-labelled entries on this day clear it to 0.00
+      //    before new same-day items open a fresh tab, settle up through the settlement entries.
+      const settlementItems = dayItems.filter((x) => x.isSettlementReason);
+      const nonSettlementItems = dayItems.filter((x) => !x.isSettlementReason);
+      if (
+        runningCents !== 0 &&
+        settlementItems.length > 0 &&
+        nonSettlementItems.length > 0 &&
+        runningCents + settlementItems.reduce((s, x) => s + x.cents, 0) === 0
+      ) {
+        for (const it of settlementItems) {
+          orderedTimeline.push(it);
+          runningCents += it.cents;
+        }
+        lastZeroIndex = orderedTimeline.length - 1;
+
+        for (const it of nonSettlementItems.sort((a, b) => a.orderTs - b.orderTs)) {
+          orderedTimeline.push(it);
+          runningCents += it.cents;
+          if (runningCents === 0) {
+            lastZeroIndex = orderedTimeline.length - 1;
+          }
+        }
+        continue;
+      }
+
+      // 3. Default intra-day chronological order
+      const orderedDay = [...dayItems].sort(
+        (a, b) =>
+          a.orderTs - b.orderTs ||
+          Number(a.isSettlementReason) - Number(b.isSettlementReason)
+      );
+      for (const it of orderedDay) {
+        orderedTimeline.push(it);
+        runningCents += it.cents;
+        if (runningCents === 0) {
+          lastZeroIndex = orderedTimeline.length - 1;
+        }
+      }
+    }
+
+    if (lastZeroIndex >= 0) {
+      for (let i = 0; i <= lastZeroIndex; i++) {
+        orderedTimeline[i].row.status = 'settled';
+      }
+    }
+  }
+
+  const mappedDebts: MappedDebtRow[] = intermediateDebts.map((x) => x.row);
+  let activeDebtsImported = 0;
+  let settledDebtsImported = 0;
+  for (const d of mappedDebts) {
+    if (d.status === 'settled') settledDebtsImported++;
+    else activeDebtsImported++;
   }
 
   // 4. Map Milestones

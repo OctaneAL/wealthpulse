@@ -25,7 +25,15 @@ import { cn } from '../lib/utils';
 type StatusFilter = 'active' | 'settled' | 'all';
 
 export function DebtsPage() {
-  const { debts, baseCurrency, fx, createDebt, updateDebt, deleteDebt } = useWealth();
+  const {
+    debts,
+    baseCurrency,
+    fx,
+    createDebt,
+    updateDebt,
+    deleteDebt,
+    settlePersonDebts,
+  } = useWealth();
 
   const [statusFilter, setStatusFilter] = useState<StatusFilter>('active');
   const [modalOpen, setModalOpen] = useState(false);
@@ -41,15 +49,24 @@ export function DebtsPage() {
   const [formError, setFormError] = useState<string | null>(null);
   const [submitting, setSubmitting] = useState(false);
 
+  // Aggregate Owed to Me vs I Owe by per-person net active balance so bilateral offsets
+  // within one person's tab net cleanly instead of inflating both sides.
   const summary = useMemo(() => {
-    let receivablesBase = 0;
-    let payablesBase = 0;
+    const netByPerson = new Map<string, number>();
     for (const d of debts) {
       if (d.status !== 'active') continue;
+      const key = d.personName.trim().toLowerCase();
       const valBase = convertCurrency(d.amount, d.currency, baseCurrency, null, fx.rates);
-      if (valBase > 0) receivablesBase += valBase;
-      else payablesBase += valBase; // negative
+      netByPerson.set(key, (netByPerson.get(key) ?? 0) + valBase);
     }
+
+    let receivablesBase = 0;
+    let payablesBase = 0;
+    for (const netVal of netByPerson.values()) {
+      if (netVal > 0.005) receivablesBase += netVal;
+      else if (netVal < -0.005) payablesBase += netVal;
+    }
+
     return {
       receivablesBase,
       payablesBase,
@@ -72,6 +89,7 @@ export function DebtsPage() {
       {
         personName: string;
         items: Debt[];
+        activeCount: number;
         activeNetBase: number;
       }
     >();
@@ -80,11 +98,12 @@ export function DebtsPage() {
       const key = d.personName.trim().toLowerCase();
       let group = map.get(key);
       if (!group) {
-        group = { personName: d.personName, items: [], activeNetBase: 0 };
+        group = { personName: d.personName, items: [], activeCount: 0, activeNetBase: 0 };
         map.set(key, group);
       }
       group.items.push(d);
       if (d.status === 'active') {
+        group.activeCount += 1;
         group.activeNetBase += convertCurrency(
           d.amount,
           d.currency,
@@ -96,7 +115,9 @@ export function DebtsPage() {
     }
 
     return Array.from(map.values()).sort(
-      (a, b) => Math.abs(b.activeNetBase) - Math.abs(a.activeNetBase)
+      (a, b) =>
+        Math.abs(b.activeNetBase) - Math.abs(a.activeNetBase) ||
+        b.items.length - a.items.length
     );
   }, [baseCurrency, debts, fx.rates, statusFilter]);
 
@@ -279,25 +300,46 @@ export function DebtsPage() {
                   </div>
                 </div>
 
-                <div className="text-right">
-                  <div className="text-[10px] uppercase tracking-wider text-[var(--text-muted)]">
-                    Active Net
-                  </div>
-                  <div
-                    className={cn(
-                      'text-sm font-mono-num font-semibold',
-                      group.activeNetBase > 0
-                        ? 'text-[var(--positive)]'
-                        : group.activeNetBase < 0
-                          ? 'text-[var(--negative)]'
-                          : 'text-[var(--text-muted)]'
-                    )}
-                  >
-                    <MoneyValue
-                      amount={group.activeNetBase}
-                      currency={baseCurrency}
-                      signed={group.activeNetBase !== 0}
-                    />
+                <div className="flex items-center gap-3">
+                  {group.activeCount > 0 && (
+                    <Button
+                      size="sm"
+                      variant="secondary"
+                      onClick={() => {
+                        if (
+                          window.confirm(
+                            `Mark all ${group.activeCount} active entry(s) with ${group.personName} as settled?`
+                          )
+                        ) {
+                          void settlePersonDebts(group.personName);
+                        }
+                      }}
+                    >
+                      <CheckCircle2 className="w-3.5 h-3.5 text-[var(--accent-primary)]" />
+                      <span>Settle All</span>
+                    </Button>
+                  )}
+
+                  <div className="text-right">
+                    <div className="text-[10px] uppercase tracking-wider text-[var(--text-muted)]">
+                      Active Net
+                    </div>
+                    <div
+                      className={cn(
+                        'text-sm font-mono-num font-semibold',
+                        group.activeNetBase > 0
+                          ? 'text-[var(--positive)]'
+                          : group.activeNetBase < 0
+                            ? 'text-[var(--negative)]'
+                            : 'text-[var(--text-muted)]'
+                      )}
+                    >
+                      <MoneyValue
+                        amount={group.activeNetBase}
+                        currency={baseCurrency}
+                        signed={group.activeNetBase !== 0}
+                      />
+                    </div>
                   </div>
                 </div>
               </div>

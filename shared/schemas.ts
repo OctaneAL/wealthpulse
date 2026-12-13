@@ -131,6 +131,11 @@ export type CreateDebtInput = z.infer<typeof CreateDebtInputSchema>;
 export const UpdateDebtInputSchema = CreateDebtInputSchema.partial();
 export type UpdateDebtInput = z.infer<typeof UpdateDebtInputSchema>;
 
+export const SettlePersonDebtsInputSchema = z.object({
+  personName: z.string().trim().min(1, 'Person name is required').max(120),
+});
+export type SettlePersonDebtsInput = z.infer<typeof SettlePersonDebtsInputSchema>;
+
 export interface Milestone {
   id: string;
   title: string;

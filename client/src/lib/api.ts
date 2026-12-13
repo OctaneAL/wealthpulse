@@ -140,6 +140,11 @@ export const api = {
     request<{ ok: boolean; id: string }>(`/api/debts/${encodeURIComponent(id)}`, {
       method: 'DELETE',
     }),
+  settlePersonDebts: (personName: string) =>
+    request<{ ok: boolean; settledCount: number; debts: Debt[] }>('/api/debts/settle-person', {
+      method: 'POST',
+      body: JSON.stringify({ personName }),
+    }),
 
   createMilestone: (input: CreateMilestoneInput) =>
     request<Milestone>('/api/milestones', {

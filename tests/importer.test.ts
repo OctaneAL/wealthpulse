@@ -181,6 +181,65 @@ describe('Firestore -> PostgreSQL Idempotent Mapper', () => {
     expect(mapped.stats.settledDebtsImported).toBe(12);
   });
 
+  it('detects chronological zero-balance checkpoints in v1 running person ledgers (offsetting Settlement rows)', () => {
+    const payload: FirestoreRawPayload = {
+      userDoc: { baseCurrency: 'PLN' },
+      categories: [],
+      snapshots: [],
+      milestones: [],
+      debts: [
+        // Ivan: two historical tabs both settled to 0.00 via offsetting "Settlement" entries
+        { id: 'iv-1', data: { personName: 'Ivan', amount: -296, reason: 'Warsaw booking', date: '2026-05-01' } },
+        { id: 'iv-2', data: { personName: 'Ivan', amount: -59, reason: 'Warsaw', date: '2026-05-12' } },
+        { id: 'iv-3', data: { personName: 'Ivan', amount: 355, reason: 'Settlement', date: '2026-05-16' } },
+        { id: 'iv-4', data: { personName: 'Ivan', amount: 806, reason: 'booking madeira', date: '2026-10-17' } },
+        { id: 'iv-5', data: { personName: 'Ivan', amount: 60, reason: 'Backpack', date: '2026-10-17' } },
+        { id: 'iv-6', data: { personName: 'Ivan', amount: -258, reason: 'booking porto', date: '2026-10-17' } },
+        { id: 'iv-7', data: { personName: 'Ivan', amount: 12, reason: 'IC to Katowice', date: '2026-10-18' } },
+        { id: 'iv-8', data: { personName: 'Ivan', amount: -620, reason: 'Settlement', date: '2026-12-05' } },
+
+        // Vadym: two settled chapters (May 18 and same-day Jul 27 restaurant + Settlement), then open active tab
+        { id: 'va-1', data: { personName: 'Vadym', amount: 81, reason: 'Warsaw leftovers', date: '2026-04-28' } },
+        { id: 'va-2', data: { personName: 'Vadym', amount: -48, reason: 'Club', date: '2026-05-03' } },
+        { id: 'va-3', data: { personName: 'Vadym', amount: -7, reason: '.', date: '2026-05-03' } },
+        { id: 'va-4', data: { personName: 'Vadym', amount: -26, reason: 'Settlement', date: '2026-05-18' } },
+        { id: 'va-5', data: { personName: 'Vadym', amount: 561, reason: 'June-July items', date: '2026-07-26' } },
+        // Deliberately list Settlement before Warsaw restaurant on 2026-07-27 to verify same-day zero resolution
+        { id: 'va-6', data: { personName: 'Vadym', amount: -627, reason: 'Settlement', date: '2026-07-27' } },
+        { id: 'va-7', data: { personName: 'Vadym', amount: 66, reason: 'Warsaw restaurant', date: '2026-07-27' } },
+        // Open tab after Jul 27 (net +3,440.00 PLN)
+        { id: 'va-8', data: { personName: 'Vadym', amount: 40, reason: 'Tenis', date: '2026-07-30' } },
+        { id: 'va-9', data: { personName: 'Vadym', amount: 3700, reason: '1/2 salary', date: '2026-08-25' } },
+        { id: 'va-10', data: { personName: 'Vadym', amount: -300, reason: 'Flowers', date: '2026-11-12' } },
+
+        // Taxes: single open payable
+        { id: 'tx-1', data: { personName: 'Taxes', amount: -4200, reason: 'sold RSUs', date: '2026-08-25' } },
+      ],
+    };
+
+    const mapped = mapFirestoreRawToEntities(payload, '2026-12-13');
+    const byId = Object.fromEntries(mapped.debts.map((d) => [d.id, d.status]));
+
+    // All 8 Ivan rows settled
+    for (let i = 1; i <= 8; i++) {
+      expect(byId[`iv-${i}`]).toBe('settled');
+    }
+
+    // Vadym pre-Jul-27 chapters settled, post-Jul-27 open tab active
+    for (let i = 1; i <= 7; i++) {
+      expect(byId[`va-${i}`]).toBe('settled');
+    }
+    expect(byId['va-8']).toBe('active');
+    expect(byId['va-9']).toBe('active');
+    expect(byId['va-10']).toBe('active');
+
+    // Taxes remains active
+    expect(byId['tx-1']).toBe('active');
+
+    expect(mapped.stats.settledDebtsImported).toBe(15); // 8 Ivan + 7 Vadym
+    expect(mapped.stats.activeDebtsImported).toBe(4); // 3 Vadym + 1 Taxes
+  });
+
   it('is strictly idempotent across repeated invocations', () => {
     const firstRun = mapFirestoreRawToEntities(samplePayload, '2026-12-12');
     const secondRun = mapFirestoreRawToEntities(samplePayload, '2026-12-12');

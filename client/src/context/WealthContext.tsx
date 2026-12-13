@@ -77,6 +77,7 @@ interface WealthContextValue {
   createDebt: (input: CreateDebtInput) => Promise<Debt>;
   updateDebt: (id: string, patch: UpdateDebtInput) => Promise<Debt>;
   deleteDebt: (id: string) => Promise<void>;
+  settlePersonDebts: (personName: string) => Promise<void>;
 
   createMilestone: (input: CreateMilestoneInput) => Promise<Milestone>;
   updateMilestone: (id: string, patch: UpdateMilestoneInput) => Promise<Milestone>;
@@ -365,8 +366,27 @@ export function WealthProvider({ children }: { children: React.ReactNode }) {
   const createDebt = useCallback(
     async (input: CreateDebtInput) => {
       const created = await api.createDebt(input);
-      setDebts((prev) => [created, ...prev]);
-      pushToast('Debt entry added');
+      const wasAutoSettled =
+        created.status === 'settled' && (input.status ?? 'active') === 'active';
+
+      setDebts((prev) => {
+        const next = [created, ...prev];
+        if (!wasAutoSettled) return next;
+        const personKey = created.personName.trim().toLowerCase();
+        return next.map((d) =>
+          d.status === 'active' &&
+          d.currency === created.currency &&
+          d.personName.trim().toLowerCase() === personKey
+            ? { ...d, status: 'settled' }
+            : d
+        );
+      });
+
+      pushToast(
+        wasAutoSettled
+          ? `Balance with ${created.personName} reached 0.00 — marked entries as settled`
+          : 'Debt entry added'
+      );
       return created;
     },
     [pushToast]
@@ -391,6 +411,15 @@ export function WealthProvider({ children }: { children: React.ReactNode }) {
       await api.deleteDebt(id);
       setDebts((prev) => prev.filter((d) => d.id !== id));
       pushToast('Debt entry deleted', 'info');
+    },
+    [pushToast]
+  );
+
+  const settlePersonDebts = useCallback(
+    async (personName: string) => {
+      const res = await api.settlePersonDebts(personName);
+      setDebts(res.debts);
+      pushToast(`Settled ${res.settledCount} entry(s) with ${personName}`);
     },
     [pushToast]
   );
@@ -478,6 +507,7 @@ export function WealthProvider({ children }: { children: React.ReactNode }) {
       createDebt,
       updateDebt,
       deleteDebt,
+      settlePersonDebts,
       createMilestone,
       updateMilestone,
       reorderMilestones,
@@ -519,6 +549,7 @@ export function WealthProvider({ children }: { children: React.ReactNode }) {
       createDebt,
       updateDebt,
       deleteDebt,
+      settlePersonDebts,
       createMilestone,
       updateMilestone,
       reorderMilestones,

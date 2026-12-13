@@ -12,6 +12,7 @@ import {
   CreateMilestoneInputSchema,
   DateStringSchema,
   ReorderIdsInputSchema,
+  SettlePersonDebtsInputSchema,
   UpdateAccountInputSchema,
   UpdateDebtInputSchema,
   UpdateMilestoneInputSchema,
@@ -420,20 +421,87 @@ export function createApp({
     '/api/debts',
     asyncHandler(async (req, res) => {
       const input = CreateDebtInputSchema.parse(req.body);
-      const [row] = await db
-        .insert(debts)
-        .values({
-          id: crypto.randomUUID(),
-          personName: input.personName,
-          amount: input.amount.toFixed(2),
-          currency: input.currency,
-          reason: input.reason ?? '',
-          date: input.date,
-          status: input.status ?? 'active',
-        })
-        .returning();
+      const createdRow = await db.transaction(async (tx) => {
+        const [inserted] = await tx
+          .insert(debts)
+          .values({
+            id: crypto.randomUUID(),
+            personName: input.personName,
+            amount: input.amount.toFixed(2),
+            currency: input.currency,
+            reason: input.reason ?? '',
+            date: input.date,
+            status: input.status ?? 'active',
+          })
+          .returning();
 
-      res.status(201).json(serializeDebt(row));
+        // If adding an active entry brings this person's active balance in that currency to 0.00,
+        // automatically settle all active entries for (person, currency).
+        if (inserted.status === 'active') {
+          const activeRows = await tx
+            .select()
+            .from(debts)
+            .where(eq(debts.status, 'active'));
+
+          const personKey = input.personName.trim().toLowerCase();
+          const matching = activeRows.filter(
+            (r) =>
+              r.currency === input.currency &&
+              r.personName.trim().toLowerCase() === personKey
+          );
+          const sumCents = matching.reduce(
+            (sum, r) => sum + Math.round(Number(r.amount) * 100),
+            0
+          );
+
+          if (matching.length > 0 && sumCents === 0) {
+            await tx
+              .update(debts)
+              .set({ status: 'settled' })
+              .where(
+                inArray(
+                  debts.id,
+                  matching.map((r) => r.id)
+                )
+              );
+            return { ...inserted, status: 'settled' as const };
+          }
+        }
+
+        return inserted;
+      });
+
+      res.status(201).json(serializeDebt(createdRow));
+    })
+  );
+
+  app.post(
+    '/api/debts/settle-person',
+    asyncHandler(async (req, res) => {
+      const { personName } = SettlePersonDebtsInputSchema.parse(req.body);
+      const targetKey = personName.trim().toLowerCase();
+
+      const activeRows = await db
+        .select()
+        .from(debts)
+        .where(eq(debts.status, 'active'));
+
+      const idsToSettle = activeRows
+        .filter((r) => r.personName.trim().toLowerCase() === targetKey)
+        .map((r) => r.id);
+
+      if (idsToSettle.length > 0) {
+        await db
+          .update(debts)
+          .set({ status: 'settled' })
+          .where(inArray(debts.id, idsToSettle));
+      }
+
+      res.json({
+        ok: true,
+        settledCount: idsToSettle.length,
+        debts: await listDebts(db),
+      });
     })
   );
 

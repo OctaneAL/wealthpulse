@@ -6,6 +6,7 @@ import {
 } from './dates';
 import {
   EXPENSE_CATEGORIES,
+  type CreditDebitIndicator,
   type ExpenseCategory,
   type ExpenseDirection,
   type PkoCategoryRule,
@@ -55,11 +56,26 @@ const KNOWN_UPPERCASE_TOKENS = new Set([
   'PLN',
 ]);
 
+export const PAYMENT_GATEWAY_RE =
+  /(?:^|\s)(paypro|przelewy24|p24\b|payu|krajowy\s+integrator\s+p[łl]atno[śs]ci|tpay|autopay|blue\s*media|dotpay|imoje|ecard|polskie\s+ep[łl]atno[śs]ci|eservice|first\s*data|elavon|worldline|planet\s*pay)(?:\s|\.|$)/i;
+
+const POLISH_LEGAL_BRAND_ALIASES: Array<{ pattern: RegExp; cleanName: string }> = [
+  { pattern: /\b(?:jeronimo\s+martins|jmp\s+s\.?a\.?)\b/i, cleanName: 'Biedronka' },
+  { pattern: /\bterg\s+s\.?a\.?\b/i, cleanName: 'Media Expert' },
+  { pattern: /\beuro-net\b/i, cleanName: 'RTV Euro AGD' },
+  { pattern: /\blidl\s+sp\b/i, cleanName: 'Lidl' },
+  { pattern: /\bkaufland\s+polska\b/i, cleanName: 'Kaufland' },
+  { pattern: /\brossmann\s+sdp\b/i, cleanName: 'Rossmann' },
+];
+
+export function isPaymentGatewayName(text: string): boolean {
+  return PAYMENT_GATEWAY_RE.test(text.trim());
+}
+
 function toCleanTitleCase(raw: string): string {
   const collapsed = raw.replace(/\s+/g, ' ').trim();
   if (!collapsed) return 'Unknown Merchant';
 
-  // If already mixed-case (not ALL CAPS and not all lowercase), preserve intentional brand casing
   const hasUpper = /[A-ZĄĆĘŁŃÓŚŹŻ]/.test(collapsed);
   const hasLower = /[a-ząćęłńóśźż]/.test(collapsed);
   if (hasUpper && hasLower) {
@@ -75,6 +91,16 @@ function toCleanTitleCase(raw: string): string {
       return word.charAt(0).toUpperCase() + word.slice(1).toLowerCase();
     })
     .join(' ');
+}
+
+function stripGatewayPrefix(text: string): string {
+  // Turn "PAYU*ALLEGRO.PL" or "P24-JAKDOJADE" or "SUMUP *COFFEE BAR" into the underlying merchant
+  return text
+    .replace(
+      /^(?:payu|paypro|przelewy24|p24|tpay|autopay|bluemedia|dotpay|sumup|zettle|izettle|stripe|sq)\s*[*_-]\s*/i,
+      ''
+    )
+    .trim();
 }
 
 function stripPkoBoilerplate(input: string): string {
@@ -94,6 +120,8 @@ function stripPkoBoilerplate(input: string): string {
   s = s.replace(/Platnosc\s+web\s*-\s*kod\s+mobilny/gi, ' ');
   s = s.replace(/Zakup\s+przy\s+użyciu\s+kodu\s+mobilnego/gi, ' ');
   s = s.replace(/Zakup\s+przy\s+uzyciu\s+kodu\s+mobilnego/gi, ' ');
+  s = s.replace(/Przelew\s+na\s+telefon\s+przychodz[ąa]cy\s*(?:zewn[ęe]trzny|wewn[ęe]trzny)?/gi, ' ');
+  s = s.replace(/Przelew\s+na\s+telefon\s+wychodz[ąa]cy/gi, ' ');
   s = s.replace(/Płatność\s+kartą/gi, ' ');
   s = s.replace(/Platnosc\s+karta/gi, ' ');
   s = s.replace(/Płatność\s+zbliżeniowa/gi, ' ');
@@ -116,18 +144,20 @@ function stripPkoBoilerplate(input: string): string {
   s = s.replace(/\b\d{2}[./-]\d{2}[./-]\d{4}\b/g, ' ');
   s = s.replace(/\b\d{4}-\d{2}-\d{2}\b/g, ' ');
   s = s.replace(/\b\d{2}:\d{2}(?::\d{2})?\b/g, ' ');
-  s = s.replace(/\b\d{7,}\b/g, ' ');
+  s = s.replace(/\b[A-Z0-9]{2,4}-\d{6,}\b/gi, ' ');
+  s = s.replace(/\b\d{6,}\b/g, ' ');
 
   // Strip leading/trailing punctuation artifacts
   s = s.replace(/^[\s,.;:/\-_*#|]+|[\s,.;:/\-_*#|]+$/g, '');
   s = s.replace(/\s{2,}/g, ' ').trim();
 
-  return s;
+  return stripGatewayPrefix(s);
 }
 
 /**
  * Extracts a clean fallback merchantName and cleaned remittance summary
  * from Polish PKO Bank Polski raw remittance and counterparty strings.
+ * Look through payment gateways (PayPro/Przelewy24, PayU, Tpay, Autopay) into the underlying store when available.
  */
 export function cleanPkoRemittanceAndMerchant(
   rawRemittance: string,
@@ -136,7 +166,17 @@ export function cleanPkoRemittanceAndMerchant(
   const remittance = (rawRemittance || '').replace(/\s+/g, ' ').trim();
   const counterparty = (rawCounterparty || '').replace(/\s+/g, ' ').trim();
 
-  // 1. PKO BP card transactions frequently place the POS terminal merchant right after "Adres:"
+  // Check well-known Polish corporate legal names across both counterparty & remittance
+  const combinedRaw = `${counterparty} ${remittance}`;
+  for (const alias of POLISH_LEGAL_BRAND_ALIASES) {
+    if (alias.pattern.test(combinedRaw)) {
+      return {
+        merchantName: alias.cleanName,
+        cleanedRemittance: stripPkoBoilerplate(remittance) || remittance,
+      };
+    }
+  }
+
   let posAddressMerchant = '';
   const adresMatch =
     /Adres\s*:\s*(.+?)(?=\s+(?:Tytuł|Tytul|Data|Nr karty|Kwota|Kurs|Numer)\s*:|$)/i.exec(
@@ -147,14 +187,26 @@ export function cleanPkoRemittanceAndMerchant(
   }
 
   const cleanedRemittance = stripPkoBoilerplate(remittance);
+  const cleanedCounterparty = stripPkoBoilerplate(counterparty);
 
   const counterpartyIsGenericBank =
     !counterparty ||
     /^(?:PKO\s+BANK\s+POLSKI|PKO\s+BP|BANK\s+PKO)$/i.test(counterparty);
 
+  const counterpartyIsGateway = isPaymentGatewayName(counterparty);
+
   let chosen = '';
-  if (!counterpartyIsGenericBank && counterparty.length >= 2) {
-    chosen = stripPkoBoilerplate(counterparty) || counterparty;
+  if (counterpartyIsGateway) {
+    // Prefer real merchant extracted from Adres: or Tytuł: if meaningful letters remain
+    const nonGatewayCandidate =
+      posAddressMerchant && !isPaymentGatewayName(posAddressMerchant) && /[a-zA-ZąćęłńóśźżĄĆĘŁŃÓŚŹŻ]{3,}/.test(posAddressMerchant)
+        ? posAddressMerchant
+        : cleanedRemittance && !isPaymentGatewayName(cleanedRemittance) && /[a-zA-ZąćęłńóśźżĄĆĘŁŃÓŚŹŻ]{3,}/.test(cleanedRemittance)
+          ? cleanedRemittance
+          : '';
+    chosen = nonGatewayCandidate || cleanedCounterparty || counterparty;
+  } else if (!counterpartyIsGenericBank && counterparty.length >= 2) {
+    chosen = cleanedCounterparty || counterparty;
   } else if (posAddressMerchant.length >= 2) {
     chosen = posAddressMerchant;
   } else if (cleanedRemittance.length >= 2) {
@@ -165,13 +217,12 @@ export function cleanPkoRemittanceAndMerchant(
     chosen = 'PKO Transaction';
   }
 
-  // Trim store/terminal trailing numbers like "BIEDRONKA NR 4215" -> "Biedronka" while keeping brand core
-  chosen = chosen
-    .replace(/\s+(?:NR|SKLEP|PUNKT|STACJA|TERMINAL)\s*#?\d+[A-Z0-9-]*$/i, '')
+  chosen = stripGatewayPrefix(chosen)
+    .replace(/\s+(?:NR|SKLEP|PUNKT|STACJA|TERMINAL|FILIA|ODDZIAL)\s*#?\d+[A-Z0-9-]*$/i, '')
+    .replace(/\s+(?:SP\.?\s*Z\s*O\.?\s*O\.?|S\.?\s*A\.?|SP\.?\s*K\.?)$/i, '')
     .replace(/\s+[A-Z]?\d{4,}$/i, '')
     .trim();
 
-  // Limit overly long remittance fallback titles cleanly
   if (chosen.length > 64) {
     chosen = chosen.slice(0, 64).trim();
   }
@@ -213,6 +264,140 @@ export function matchUserCategoryRule(
   }
 
   return null;
+}
+
+/**
+ * Returns true if a transaction has not been verified by the user (`!isManualOverride`)
+ * and either fell into `'Other'` or had low AI confidence (`< 0.55`).
+ */
+export function isTransactionNeedsReview(
+  tx: Pick<PkoTransaction, 'category' | 'isManualOverride' | 'isExcluded' | 'aiConfidence'>
+): boolean {
+  if (tx.isManualOverride) return false;
+  if (tx.isExcluded) return false;
+  if (tx.category === 'Other') return true;
+  if (tx.aiConfidence !== null && tx.aiConfidence < 0.55) return true;
+  return false;
+}
+
+export interface MerchantTriageGroup {
+  groupKey: string;
+  merchantName: string;
+  creditDebitIndicator: CreditDebitIndicator;
+  transactions: PkoTransaction[];
+  txCount: number;
+  unverifiedCount: number;
+  needsReviewCount: number;
+  totalAmountPln: number;
+  dominantCategory: ExpenseCategory;
+  dominantDirection: ExpenseDirection;
+  dominantExcluded: boolean;
+  hasMixedCategories: boolean;
+  isPaymentGateway: boolean;
+  sampleRemittance: string;
+  latestBookingDate: string;
+}
+
+/**
+ * Groups transactions by normalized `(merchantName, DBIT/CRDT)` so the user can review,
+ * confirm, or re-categorize 30+ repeating purchases in a single click.
+ */
+export function groupTransactionsByMerchant(
+  transactions: readonly PkoTransaction[]
+): MerchantTriageGroup[] {
+  const map = new Map<string, PkoTransaction[]>();
+
+  for (const tx of transactions) {
+    const normMerchant = tx.merchantName.trim().toLowerCase() || 'unknown';
+    const key = `${tx.creditDebitIndicator}:${normMerchant}`;
+    let list = map.get(key);
+    if (!list) {
+      list = [];
+      map.set(key, list);
+    }
+    list.push(tx);
+  }
+
+  const groups: MerchantTriageGroup[] = [];
+
+  for (const [groupKey, list] of map.entries()) {
+    const first = list[0];
+    let totalAmountPln = 0;
+    let unverifiedCount = 0;
+    let needsReviewCount = 0;
+    let latestBookingDate = first.bookingDate;
+    let sampleRemittance = first.rawRemittance;
+
+    const categoryCounts = new Map<string, number>();
+    const modeCounts = new Map<string, { direction: ExpenseDirection; isExcluded: boolean; count: number }>();
+
+    for (const tx of list) {
+      totalAmountPln += Math.abs(tx.amount);
+      if (!tx.isManualOverride) unverifiedCount++;
+      if (isTransactionNeedsReview(tx)) needsReviewCount++;
+      if (tx.bookingDate > latestBookingDate) latestBookingDate = tx.bookingDate;
+      if (!sampleRemittance && tx.rawRemittance) sampleRemittance = tx.rawRemittance;
+
+      categoryCounts.set(tx.category, (categoryCounts.get(tx.category) ?? 0) + 1);
+      const modeKey = `${tx.direction}|${tx.isExcluded}`;
+      const prevMode = modeCounts.get(modeKey);
+      modeCounts.set(modeKey, {
+        direction: tx.direction,
+        isExcluded: tx.isExcluded,
+        count: (prevMode?.count ?? 0) + 1,
+      });
+    }
+
+    let dominantCategory: ExpenseCategory = first.category;
+    let bestCatCount = -1;
+    for (const [cat, cnt] of categoryCounts.entries()) {
+      if (cnt > bestCatCount) {
+        bestCatCount = cnt;
+        dominantCategory = cat as ExpenseCategory;
+      }
+    }
+
+    let dominantDirection: ExpenseDirection = first.direction;
+    let dominantExcluded = first.isExcluded;
+    let bestModeCount = -1;
+    for (const entry of modeCounts.values()) {
+      if (entry.count > bestModeCount) {
+        bestModeCount = entry.count;
+        dominantDirection = entry.direction;
+        dominantExcluded = entry.isExcluded;
+      }
+    }
+
+    const gatewayCheck =
+      isPaymentGatewayName(first.merchantName) ||
+      (first.rawCounterparty ? isPaymentGatewayName(first.rawCounterparty) && isPaymentGatewayName(first.merchantName) : false);
+
+    groups.push({
+      groupKey,
+      merchantName: first.merchantName,
+      creditDebitIndicator: first.creditDebitIndicator,
+      transactions: list,
+      txCount: list.length,
+      unverifiedCount,
+      needsReviewCount,
+      totalAmountPln: Number(totalAmountPln.toFixed(2)),
+      dominantCategory,
+      dominantDirection,
+      dominantExcluded,
+      hasMixedCategories: categoryCounts.size > 1,
+      isPaymentGateway: gatewayCheck,
+      sampleRemittance,
+      latestBookingDate,
+    });
+  }
+
+  return groups.sort(
+    (a, b) =>
+      b.needsReviewCount - a.needsReviewCount ||
+      b.unverifiedCount - a.unverifiedCount ||
+      b.txCount - a.txCount ||
+      b.totalAmountPln - a.totalAmountPln
+  );
 }
 
 export type ExpensePeriodPreset =
@@ -296,8 +481,10 @@ export function computeExpensePeriodWindow(
     dateFrom = `${String(year).padStart(4, '0')}-01-01`;
     dateTo = todayStr;
   } else {
-    // custom
-    const validFrom = customFrom && isValidDateString(customFrom) ? customFrom : addDaysToDateString(todayStr, -29);
+    const validFrom =
+      customFrom && isValidDateString(customFrom)
+        ? customFrom
+        : addDaysToDateString(todayStr, -29);
     const validTo = customTo && isValidDateString(customTo) ? customTo : todayStr;
     dateFrom = validFrom <= validTo ? validFrom : validTo;
     dateTo = validFrom <= validTo ? validTo : validFrom;
@@ -402,13 +589,6 @@ function sumPeriodNetSpending(
   };
 }
 
-/**
- * Computes the 4 cashflow KPI cards with BLIK / refund offset netting:
- * - Real Net Spending = sum(expense where !isExcluded) - sum(offset where !isExcluded)
- * - Real Income = sum(income where !isExcluded)
- * - Net Cashflow = Real Income - Real Net Spending
- * - Excluded & Transfers = sum & count of (isExcluded || direction === 'transfer')
- */
 export function computeExpenseCashflowKpis(
   periodTransactions: readonly Pick<
     PkoTransaction,
@@ -473,10 +653,6 @@ export interface CategoryNetBreakdownItem {
   txCount: number;
 }
 
-/**
- * Nets `offset` inflows directly against their assigned `category`:
- * e.g. 200 PLN Dining expense + 100 PLN BLIK Dining offset = 100 PLN net Dining.
- */
 export function computeCategoryBreakdown(
   transactions: readonly Pick<
     PkoTransaction,
@@ -558,7 +734,9 @@ export function deriveModePresetChanges(
       direction: 'income',
       isExcluded: false,
       category:
-        currentCategory === 'Internal / Transfer' ? 'Salary & Income' : currentCategory,
+        currentCategory === 'Internal / Transfer' || currentCategory === 'Other'
+          ? 'Salary & Income'
+          : currentCategory,
     };
   }
   if (mode === 'offset') {

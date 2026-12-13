@@ -330,6 +330,44 @@ export interface PkoSyncRunResult {
   latestBalance: number | null;
 }
 
+export const BulkUpdatePkoTransactionsInputSchema = z.object({
+  ids: z.array(z.string().min(1)).min(1).max(2000),
+  patch: UpdatePkoTransactionInputSchema,
+  saveRule: z
+    .object({
+      matchPattern: z.string().trim().min(2).max(160),
+      cleanMerchantName: z.string().trim().max(160).nullable().optional(),
+    })
+    .nullable()
+    .optional(),
+});
+export type BulkUpdatePkoTransactionsInput = z.infer<
+  typeof BulkUpdatePkoTransactionsInputSchema
+>;
+
+export interface BulkUpdatePkoTransactionsResponse {
+  updatedCount: number;
+  ruleSaved: boolean;
+  retroactivelyUpdatedCount: number;
+}
+
+export const ReanalyzePkoTransactionsInputSchema = z.object({
+  scope: z.enum(['all_unverified', 'only_other']).default('all_unverified'),
+});
+export type ReanalyzePkoTransactionsInput = z.infer<
+  typeof ReanalyzePkoTransactionsInputSchema
+>;
+
+export interface ReanalyzePkoTransactionsResponse {
+  scope: 'all_unverified' | 'only_other';
+  totalEvaluated: number;
+  updatedCount: number;
+  rulesMatchedCount: number;
+  geminiCategorizedCount: number;
+  fallbackCategorizedCount: number;
+  stillNeedsReviewCount: number;
+}
+
 export interface BootstrapPayload {
   settings: UserSettings;
   accounts: Account[];
@@ -339,4 +377,5 @@ export interface BootstrapPayload {
   fx: FxQuoteResponse;
   pkoStatus?: PkoSyncStatusResponse;
 }
+
 

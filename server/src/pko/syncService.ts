@@ -8,9 +8,12 @@ import {
 } from '../../../shared/dates';
 import {
   cleanPkoRemittanceAndMerchant,
+  isPaymentGatewayName,
   matchUserCategoryRule,
 } from '../../../shared/pko';
 import type {
+  BulkUpdatePkoTransactionsInput,
+  BulkUpdatePkoTransactionsResponse,
   CreatePkoCategoryRuleInput,
   CreditDebitIndicator,
   PkoCategoryRule,
@@ -18,6 +21,7 @@ import type {
   PkoSyncRunResult,
   PkoSyncStatusResponse,
   PkoTransaction,
+  ReanalyzePkoTransactionsResponse,
   UpdatePkoTransactionInput,
 } from '../../../shared/schemas';
 import type { AppDb } from '../db/client';
@@ -30,6 +34,7 @@ import {
   categorizeNewTransactionsWithGemini,
   type CategorizerInputItem,
   type CategorizerOutputItem,
+  type UserCategorizationExample,
 } from './categorizer';
 import {
   ConsentExpiredError,
@@ -714,6 +719,295 @@ export async function createOrUpdatePkoRuleAndApply(
   return {
     rule,
     retroactivelyUpdatedCount: matchingIds.length,
+  };
+}
+
+/**
+ * Bulk-updates a set of transaction IDs, marks them user-verified (`isManualOverride = true`),
+ * and optionally saves a merchant rule (skipping generic payment gateway names as rules).
+ */
+export async function bulkUpdatePkoTransactions(
+  db: AppDb,
+  input: BulkUpdatePkoTransactionsInput
+): Promise<BulkUpdatePkoTransactionsResponse> {
+  const { ids, patch, saveRule } = input;
+
+  const updateSet: Partial<typeof pkoTransactions.$inferInsert> = {
+    isManualOverride: true,
+  };
+  if (patch.category !== undefined) updateSet.category = patch.category;
+  if (patch.direction !== undefined) updateSet.direction = patch.direction;
+  if (patch.isExcluded !== undefined) updateSet.isExcluded = patch.isExcluded;
+  if (patch.merchantName !== undefined) updateSet.merchantName = patch.merchantName;
+  if (patch.isRecurring !== undefined) updateSet.isRecurring = patch.isRecurring;
+  if (patch.userNote !== undefined) {
+    updateSet.userNote = patch.userNote && patch.userNote.trim() ? patch.userNote.trim() : null;
+  }
+
+  const updatedRows = await db
+    .update(pkoTransactions)
+    .set(updateSet)
+    .where(inArray(pkoTransactions.id, ids))
+    .returning();
+
+  let ruleSaved = false;
+  let retroactivelyUpdatedCount = 0;
+
+  if (
+    saveRule &&
+    saveRule.matchPattern.trim().length >= 2 &&
+    !isPaymentGatewayName(saveRule.matchPattern)
+  ) {
+    const sampleRow = updatedRows[0];
+    const effectiveCat = patch.category ?? sampleRow?.category;
+    if (effectiveCat) {
+      const ruleRes = await createOrUpdatePkoRuleAndApply(db, {
+        matchPattern: saveRule.matchPattern.trim(),
+        category: effectiveCat,
+        direction: patch.direction ?? sampleRow?.direction ?? null,
+        isExcluded: patch.isExcluded ?? sampleRow?.isExcluded ?? null,
+        cleanMerchantName:
+          saveRule.cleanMerchantName?.trim() ||
+          patch.merchantName?.trim() ||
+          null,
+      });
+      ruleSaved = true;
+      retroactivelyUpdatedCount = ruleRes.retroactivelyUpdatedCount;
+    }
+  }
+
+  return {
+    updatedCount: updatedRows.length,
+    ruleSaved,
+    retroactivelyUpdatedCount,
+  };
+}
+
+async function buildUserFewShotExamples(
+  db: AppDb,
+  rules: readonly PkoCategoryRule[]
+): Promise<UserCategorizationExample[]> {
+  const examples: UserCategorizationExample[] = [];
+  const seen = new Set<string>();
+
+  for (const r of rules) {
+    const key = r.matchPattern.trim().toLowerCase();
+    if (!key || seen.has(key)) continue;
+    seen.add(key);
+    examples.push({
+      merchantOrPattern: r.matchPattern.trim(),
+      category: r.category,
+      direction: r.direction,
+      isExcluded: Boolean(r.isExcluded ?? r.direction === 'transfer'),
+    });
+    if (examples.length >= 25) return examples;
+  }
+
+  const verifiedRows = await db
+    .select()
+    .from(pkoTransactions)
+    .where(eq(pkoTransactions.isManualOverride, true))
+    .orderBy(desc(pkoTransactions.bookingDate))
+    .limit(50);
+
+  for (const row of verifiedRows) {
+    const key = row.merchantName.trim().toLowerCase();
+    if (!key || seen.has(key) || isPaymentGatewayName(key)) continue;
+    seen.add(key);
+    examples.push({
+      merchantOrPattern: row.merchantName.trim(),
+      category: row.category,
+      direction: row.direction,
+      isExcluded: row.isExcluded,
+    });
+    if (examples.length >= 25) break;
+  }
+
+  return examples;
+}
+
+/**
+ * Re-runs user rules, Polish remittance/legal-entity cleaning, and deduplicated Gemini categorization
+ * across existing unverified (`isManualOverride === false`) transactions.
+ * - `scope = 'all_unverified'` fixes BOTH `'Other'` rows AND wrong previous Gemini guesses!
+ * - `scope = 'only_other'` re-analyzes only unverified rows currently in `'Other'`.
+ * - Strictly preserves every user-verified (`isManualOverride === true`) row.
+ */
+export async function reanalyzePkoTransactions(
+  db: AppDb,
+  scope: 'all_unverified' | 'only_other' = 'all_unverified',
+  customCategorizer?: (
+    items: readonly CategorizerInputItem[],
+    userExamples: readonly UserCategorizationExample[]
+  ) => Promise<CategorizerOutputItem[]>
+): Promise<ReanalyzePkoTransactionsResponse> {
+  const rules = await listPkoRules(db);
+  const userExamples = await buildUserFewShotExamples(db, rules);
+
+  const candidates = await db
+    .select()
+    .from(pkoTransactions)
+    .where(
+      scope === 'only_other'
+        ? and(
+            eq(pkoTransactions.isManualOverride, false),
+            eq(pkoTransactions.category, 'Other')
+          )
+        : eq(pkoTransactions.isManualOverride, false)
+    );
+
+  if (candidates.length === 0) {
+    return {
+      scope,
+      totalEvaluated: 0,
+      updatedCount: 0,
+      rulesMatchedCount: 0,
+      geminiCategorizedCount: 0,
+      fallbackCategorizedCount: 0,
+      stillNeedsReviewCount: 0,
+    };
+  }
+
+  interface PendingRowUpdate {
+    id: string;
+    merchantName: string;
+    category: PkoTransaction['category'];
+    direction: PkoTransaction['direction'];
+    isExcluded: boolean;
+    isRecurring: boolean;
+    aiConfidence: number | null;
+  }
+
+  const updates: PendingRowUpdate[] = [];
+  const needsAi: Array<{
+    row: typeof pkoTransactions.$inferSelect;
+    cleanedMerchant: string;
+  }> = [];
+
+  let rulesMatchedCount = 0;
+
+  for (const row of candidates) {
+    const { merchantName: cleanedMerchant } = cleanPkoRemittanceAndMerchant(
+      row.rawRemittance,
+      row.rawCounterparty
+    );
+
+    const matchedRule = matchUserCategoryRule(
+      {
+        merchantName: cleanedMerchant,
+        rawCounterparty: row.rawCounterparty,
+        rawRemittance: row.rawRemittance,
+      },
+      rules
+    );
+
+    if (matchedRule) {
+      rulesMatchedCount++;
+      const defaultDir = row.creditDebitIndicator === 'CRDT' ? 'income' : 'expense';
+      const direction =
+        matchedRule.direction ??
+        (matchedRule.category === 'Internal / Transfer' ? 'transfer' : defaultDir);
+      const isExcluded =
+        matchedRule.isExcluded !== null
+          ? matchedRule.isExcluded
+          : direction === 'transfer';
+
+      updates.push({
+        id: row.id,
+        merchantName: matchedRule.cleanMerchantName?.trim() || cleanedMerchant,
+        category: matchedRule.category,
+        direction,
+        isExcluded,
+        isRecurring: row.isRecurring,
+        aiConfidence: 1.0,
+      });
+    } else {
+      needsAi.push({ row, cleanedMerchant });
+    }
+  }
+
+  let geminiCategorizedCount = 0;
+  let fallbackCategorizedCount = 0;
+
+  if (needsAi.length > 0) {
+    const aiInputs: CategorizerInputItem[] = needsAi.map(({ row, cleanedMerchant }) => ({
+      id: row.id,
+      bookingDate: row.bookingDate,
+      amount: Number(row.amount),
+      creditDebitIndicator: row.creditDebitIndicator,
+      fallbackMerchantName: cleanedMerchant,
+      rawCounterparty: row.rawCounterparty,
+      rawRemittance: row.rawRemittance,
+    }));
+
+    const aiResults = customCategorizer
+      ? await customCategorizer(aiInputs, userExamples)
+      : await categorizeNewTransactionsWithGemini(
+          aiInputs,
+          process.env.GEMINI_API_KEY,
+          userExamples
+        );
+    const byId = new Map(aiResults.map((r) => [r.id, r]));
+
+    for (const { row, cleanedMerchant } of needsAi) {
+      const cat = byId.get(row.id);
+      if (cat?.source === 'gemini') geminiCategorizedCount++;
+      else fallbackCategorizedCount++;
+
+      const direction =
+        cat?.direction ?? (row.creditDebitIndicator === 'CRDT' ? 'income' : 'expense');
+      const category = cat?.category ?? 'Other';
+      const isExcluded =
+        direction === 'transfer' ? true : Boolean(cat?.isExcluded ?? false);
+
+      updates.push({
+        id: row.id,
+        merchantName: cat?.merchantName || cleanedMerchant,
+        category,
+        direction,
+        isExcluded,
+        isRecurring: Boolean(cat?.isRecurring ?? row.isRecurring),
+        aiConfidence: cat?.aiConfidence ?? null,
+      });
+    }
+  }
+
+  let stillNeedsReviewCount = 0;
+  for (const u of updates) {
+    if (!u.isExcluded && (u.category === 'Other' || (u.aiConfidence !== null && u.aiConfidence < 0.55))) {
+      stillNeedsReviewCount++;
+    }
+  }
+
+  await db.transaction(async (tx) => {
+    for (const upd of updates) {
+      await tx
+        .update(pkoTransactions)
+        .set({
+          merchantName: upd.merchantName,
+          category: upd.category,
+          direction: upd.direction,
+          isExcluded: upd.isExcluded,
+          isRecurring: upd.isRecurring,
+          aiConfidence: upd.aiConfidence,
+        })
+        .where(
+          and(
+            eq(pkoTransactions.id, upd.id),
+            eq(pkoTransactions.isManualOverride, false)
+          )
+        );
+    }
+  });
+
+  return {
+    scope,
+    totalEvaluated: candidates.length,
+    updatedCount: updates.length,
+    rulesMatchedCount,
+    geminiCategorizedCount,
+    fallbackCategorizedCount,
+    stillNeedsReviewCount,
   };
 }
 

@@ -4,6 +4,9 @@ import {
   cleanPkoRemittanceAndMerchant,
   computeCategoryBreakdown,
   computeExpenseCashflowKpis,
+  groupTransactionsByMerchant,
+  isPaymentGatewayName,
+  isTransactionNeedsReview,
   matchUserCategoryRule,
 } from '../shared/pko';
 import type { PkoCategoryRule, PkoTransaction } from '../shared/schemas';
@@ -360,4 +363,174 @@ describe('PKO PSD2 Normalizer, Polish Cleaner, Offset Netting & Rule Precedence'
       ConsentExpiredError
     );
   });
+
+  it('looks past Polish payment gateways (PayPro/Przelewy24/PayU), maps legal entities, and matches Polish diacritics', () => {
+    // 1. PayPro S.A. gateway counterparty with underlying store in Adres:
+    const gatewayWithStore = cleanPkoRemittanceAndMerchant(
+      'Tytuł: P24-X991-827 Płatność web - kod mobilny Lokalizacja: Kraj: POLSKA Adres: allegro.pl',
+      'PayPro S.A.'
+    );
+    expect(isPaymentGatewayName('PayPro S.A.')).toBe(true);
+    expect(gatewayWithStore.merchantName.toLowerCase()).toContain('allegro');
+    expect(isPaymentGatewayName(gatewayWithStore.merchantName)).toBe(false);
+
+    // 2. Opaque gateway with only an order number stays honest ('Other' / low confidence)
+    const opaqueGateway = cleanPkoRemittanceAndMerchant(
+      'Tytuł: P24-991827361',
+      'PayPro S.A.'
+    );
+    expect(isPaymentGatewayName(opaqueGateway.merchantName)).toBe(true);
+    const opaqueCat = categorizePolishPkoDeterministically({
+      id: 'tx-opaque',
+      bookingDate: '2026-12-11',
+      amount: 89.99,
+      creditDebitIndicator: 'DBIT',
+      fallbackMerchantName: opaqueGateway.merchantName,
+      rawCounterparty: 'PayPro S.A.',
+      rawRemittance: 'Tytuł: P24-991827361',
+    });
+    expect(opaqueCat.category).toBe('Other');
+    expect(opaqueCat.aiConfidence).toBeLessThan(0.55);
+
+    // 3. Polish legal corporate entities (Jeronimo Martins -> Biedronka, TERG -> Media Expert)
+    const jeronimo = cleanPkoRemittanceAndMerchant(
+      'Płatność kartą JERONIMO MARTINS POLSKA S.A. KOSTRZYN',
+      'JERONIMO MARTINS POLSKA S.A.'
+    );
+    expect(jeronimo.merchantName).toBe('Biedronka');
+
+    const terg = cleanPkoRemittanceAndMerchant(
+      'Zakup TERG S.A. ZLOTOW',
+      'TERG S.A.'
+    );
+    expect(terg.merchantName).toBe('Media Expert');
+    const tergCat = categorizePolishPkoDeterministically({
+      id: 'tx-terg',
+      bookingDate: '2026-12-11',
+      amount: 499,
+      creditDebitIndicator: 'DBIT',
+      fallbackMerchantName: terg.merchantName,
+      rawCounterparty: 'TERG S.A.',
+      rawRemittance: 'Zakup TERG S.A.',
+    });
+    expect(tergCat.category).toBe('Shopping & Gear');
+
+    // 4. Unicode Polish diacritics (Żabka, Urząd Skarbowy)
+    const zabkaCat = categorizePolishPkoDeterministically({
+      id: 'tx-zabka',
+      bookingDate: '2026-12-11',
+      amount: 19.5,
+      creditDebitIndicator: 'DBIT',
+      fallbackMerchantName: 'Żabka',
+      rawCounterparty: null,
+      rawRemittance: 'Adres: ŻABKA Z9412 WARSZAWA',
+    });
+    expect(zabkaCat.category).toBe('Groceries');
+
+    const taxCat = categorizePolishPkoDeterministically({
+      id: 'tx-tax',
+      bookingDate: '2026-12-11',
+      amount: 1450,
+      creditDebitIndicator: 'DBIT',
+      fallbackMerchantName: 'Urząd Skarbowy',
+      rawCounterparty: 'URZĄD SKARBOWY WARSZAWA-MOKOTÓW',
+      rawRemittance: 'PIT-36 podatek',
+    });
+    expect(taxCat.category).toBe('Taxes & Fees');
+  });
+
+  it('marks ambiguous unlabelled incoming P2P BLIKs as Needs Review ("Other") instead of blind-guessing Dining or Salary', () => {
+    const genericP2pBlik = categorizePolishPkoDeterministically({
+      id: 'tx-p2p-ambiguous',
+      bookingDate: '2026-12-12',
+      amount: 120,
+      creditDebitIndicator: 'CRDT',
+      fallbackMerchantName: 'Vadym Kowal',
+      rawCounterparty: 'VADYM KOWAL',
+      rawRemittance: 'Tytuł: Przelew na telefon przychodzący zewnętrzny',
+    });
+
+    expect(genericP2pBlik.category).toBe('Other');
+    expect(genericP2pBlik.direction).toBe('income');
+    expect(genericP2pBlik.aiConfidence).toBeLessThan(0.55);
+    expect(
+      isTransactionNeedsReview({
+        category: genericP2pBlik.category,
+        isManualOverride: false,
+        isExcluded: genericP2pBlik.isExcluded,
+        aiConfidence: genericP2pBlik.aiConfidence,
+      })
+    ).toBe(true);
+  });
+
+  it('groups repeating merchants separately by DBIT vs CRDT and prioritizes unverified/review groups first', () => {
+    const baseTx = (overrides: Partial<PkoTransaction>): PkoTransaction => ({
+      id: 'tx-default',
+      bookingDate: '2026-12-10',
+      valueDate: '2026-12-10',
+      amount: 50,
+      signedAmount: -50,
+      currency: 'PLN',
+      creditDebitIndicator: 'DBIT',
+      direction: 'expense',
+      category: 'Groceries',
+      merchantName: 'Biedronka',
+      rawCounterparty: null,
+      rawRemittance: 'BIEDRONKA',
+      counterpartyAccount: null,
+      balanceAfter: null,
+      isExcluded: false,
+      isManualOverride: false,
+      isRecurring: false,
+      aiConfidence: 0.92,
+      userNote: null,
+      syncedAt: '2026-12-10T10:00:00Z',
+      ...overrides,
+    });
+
+    const groups = groupTransactionsByMerchant([
+      baseTx({ id: 'b-1', amount: 40, signedAmount: -40, isManualOverride: true }),
+      baseTx({ id: 'b-2', amount: 60, signedAmount: -60, isManualOverride: true }),
+      baseTx({
+        id: 'z-out',
+        merchantName: 'Zalando',
+        category: 'Shopping & Gear',
+        amount: 250,
+        signedAmount: -250,
+        creditDebitIndicator: 'DBIT',
+      }),
+      baseTx({
+        id: 'z-refund',
+        merchantName: 'Zalando',
+        category: 'Shopping & Gear',
+        direction: 'offset',
+        amount: 250,
+        signedAmount: 250,
+        creditDebitIndicator: 'CRDT',
+      }),
+      baseTx({
+        id: 'unknown-1',
+        merchantName: 'Tajemniczy Sklep',
+        category: 'Other',
+        amount: 95,
+        signedAmount: -95,
+        aiConfidence: 0.3,
+      }),
+    ]);
+
+    expect(groups).toHaveLength(4);
+    // Group needing review ('Other') floats to index 0
+    expect(groups[0].merchantName).toBe('Tajemniczy Sklep');
+    expect(groups[0].needsReviewCount).toBe(1);
+
+    // Zalando DBIT (-250) and Zalando CRDT (+250) stay separate so Money Out vs Money In actions never collide
+    const zalandoGroups = groups.filter((g) => g.merchantName === 'Zalando');
+    expect(zalandoGroups).toHaveLength(2);
+
+    const biedronkaGroup = groups.find((g) => g.merchantName === 'Biedronka')!;
+    expect(biedronkaGroup.txCount).toBe(2);
+    expect(biedronkaGroup.totalAmountPln).toBe(100);
+    expect(biedronkaGroup.unverifiedCount).toBe(0);
+  });
 });
+

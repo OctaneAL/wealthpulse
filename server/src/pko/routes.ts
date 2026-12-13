@@ -3,7 +3,9 @@ import express, { type NextFunction, type Request, type Response } from 'express
 import { eq } from 'drizzle-orm';
 import { isValidDateString } from '../../../shared/dates';
 import {
+  BulkUpdatePkoTransactionsInputSchema,
   CreatePkoCategoryRuleInputSchema,
+  ReanalyzePkoTransactionsInputSchema,
   TriggerPkoSyncInputSchema,
   UpdatePkoTransactionInputSchema,
 } from '../../../shared/schemas';
@@ -16,11 +18,13 @@ import {
   type EnableBankingClient,
 } from './enableBanking';
 import {
+  bulkUpdatePkoTransactions,
   createOrUpdatePkoRuleAndApply,
   ensurePkoSyncStatusRow,
   getPkoStatusResponse,
   listPkoRules,
   listPkoTransactions,
+  reanalyzePkoTransactions,
   SyncAlreadyRunningError,
   syncPkoAccount,
   updatePkoTransactionManualOverride,
@@ -34,12 +38,6 @@ function asyncHandler(
   };
 }
 
-/**
- * Handles Enable Banking PSD2 OAuth callback (`GET /auth/callback`).
- * Validates `pendingAuthState`, exchanges `code` via `POST /sessions`,
- * triggers async 180-day backfill on first connect or 14-day sync on renewal,
- * and redirects to `/expenses?pko=connected`.
- */
 export function createPkoCallbackHandler(
   db: AppDb,
   ebClient: EnableBankingClient = enableBankingClient
@@ -79,7 +77,6 @@ export function createPkoCallbackHandler(
       return;
     }
 
-    // Consume single-use state immediately to prevent replay
     await db
       .update(pkoSyncStatus)
       .set({ pendingAuthState: null })
@@ -109,7 +106,6 @@ export function createPkoCallbackHandler(
         })
         .where(eq(pkoSyncStatus.id, 1));
 
-      // Trigger async backfill / renewal sync without blocking browser redirect
       void syncPkoAccount(db, { days: lookbackDays, client: ebClient }).catch((err) => {
         console.error('[pko-callback] Background sync after callback failed:', err);
       });
@@ -196,6 +192,15 @@ export function createPkoApiRouter(
     })
   );
 
+  router.post(
+    '/reanalyze',
+    asyncHandler(async (req, res) => {
+      const { scope } = ReanalyzePkoTransactionsInputSchema.parse(req.body ?? {});
+      const out = await reanalyzePkoTransactions(db, scope);
+      res.json(out);
+    })
+  );
+
   router.get(
     '/transactions',
     asyncHandler(async (req, res) => {
@@ -210,6 +215,15 @@ export function createPkoApiRouter(
 
       const items = await listPkoTransactions(db, { dateFrom, dateTo });
       res.json(items);
+    })
+  );
+
+  router.post(
+    '/transactions/bulk-update',
+    asyncHandler(async (req, res) => {
+      const input = BulkUpdatePkoTransactionsInputSchema.parse(req.body);
+      const out = await bulkUpdatePkoTransactions(db, input);
+      res.json(out);
     })
   );
 

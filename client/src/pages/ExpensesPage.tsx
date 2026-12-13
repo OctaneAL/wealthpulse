@@ -4,10 +4,16 @@ import { formatDistanceToNow } from 'date-fns';
 import {
   AlertTriangle,
   ArrowLeftRight,
+  Check,
+  CheckCheck,
   ChevronDown,
   ChevronRight,
+  CornerDownLeft,
   History,
+  Keyboard,
   Landmark,
+  Layers,
+  List,
   Plus,
   RefreshCw,
   Repeat,
@@ -34,17 +40,26 @@ import {
   computeExpensePeriodWindow,
   deriveModePresetChanges,
   filterTransactionsByDateRange,
+  groupTransactionsByMerchant,
+  isPaymentGatewayName,
+  isTransactionNeedsReview,
   type ExpensePeriodPreset,
+  type MerchantTriageGroup,
 } from '@shared/pko';
 import {
   EXPENSE_CATEGORIES,
-  EXPENSE_DIRECTIONS,
   type Currency,
   type ExpenseCategory,
   type ExpenseDirection,
   type PkoCategoryRule,
   type PkoTransaction,
 } from '@shared/schemas';
+import {
+  formatPlainModeLabel,
+  MerchantGroupTriage,
+  SPENDING_CATEGORIES,
+} from '../components/expenses/MerchantGroupTriage';
+import { QuickTriageCard } from '../components/expenses/QuickTriageCard';
 import { DatePicker } from '../components/ui/DatePicker';
 import {
   Badge,
@@ -58,13 +73,16 @@ import { useWealth } from '../context/WealthContext';
 import { api } from '../lib/api';
 import { cn } from '../lib/utils';
 
+type LedgerViewMode = 'list' | 'merchants' | 'triage';
+
 type LedgerModeFilter =
   | 'all'
+  | 'unverified'
+  | 'needs_review'
   | 'expense'
   | 'income'
   | 'offset'
-  | 'excluded'
-  | 'uncategorized';
+  | 'excluded';
 
 const PERIOD_PRESETS: Array<{ key: ExpensePeriodPreset; label: string }> = [
   { key: 'this_month', label: 'This Month' },
@@ -74,6 +92,14 @@ const PERIOD_PRESETS: Array<{ key: ExpensePeriodPreset; label: string }> = [
   { key: 'ytd', label: 'YTD' },
   { key: 'all', label: 'All' },
   { key: 'custom', label: 'Custom' },
+];
+
+const RULE_DIRECTION_OPTIONS: Array<{ value: '' | ExpenseDirection; label: string }> = [
+  { value: '', label: 'Auto (from Money Out / In)' },
+  { value: 'expense', label: 'Expense' },
+  { value: 'income', label: 'Real Income' },
+  { value: 'offset', label: 'Refund / Bill Split' },
+  { value: 'transfer', label: 'Ignore / Transfer' },
 ];
 
 interface PendingRulePrompt {
@@ -108,13 +134,27 @@ export function ExpensesPage() {
   const [customTo, setCustomTo] = useState<string | null>(todayWarsaw);
   const [displayInBase, setDisplayInBase] = useState(false);
 
-  // Ledger filters
+  // View Switcher & Ledger filters
+  const [ledgerView, setLedgerView] = useState<LedgerViewMode>('list');
   const [searchQuery, setSearchQuery] = useState('');
   const [categoryFilter, setCategoryFilter] = useState<'ALL' | ExpenseCategory>('ALL');
   const [modeFilter, setModeFilter] = useState<LedgerModeFilter>('all');
   const [expandedTxId, setExpandedTxId] = useState<string | null>(null);
   const [noteDrafts, setNoteDrafts] = useState<Record<string, string>>({});
   const [merchantDrafts, setMerchantDrafts] = useState<Record<string, string>>({});
+
+  // Multi-select bulk actions in Transactions list view
+  const [selectedIds, setSelectedIds] = useState<Set<string>>(new Set());
+  const [bulkCategory, setBulkCategory] = useState<ExpenseCategory>('Groceries');
+  const [applyingBulk, setApplyingBulk] = useState(false);
+  const [busyGroupKey, setBusyGroupKey] = useState<string | null>(null);
+
+  // Re-Analyze with AI Modal
+  const [reanalyzeModalOpen, setReanalyzeModalOpen] = useState(false);
+  const [reanalyzeScope, setReanalyzeScope] = useState<'all_unverified' | 'only_other'>(
+    'all_unverified'
+  );
+  const [reanalyzing, setReanalyzing] = useState(false);
 
   // 1-click "Always apply to [merchant]" banner & Rules Manager Modal
   const [rulePrompt, setRulePrompt] = useState<PendingRulePrompt | null>(null);
@@ -193,6 +233,24 @@ export function ExpensesPage() {
     return () => clearInterval(timer);
   }, [pkoStatus?.syncInProgress, refreshPkoStatus]);
 
+  // Global counts for the Re-Analyze Modal (across entire synced history)
+  const ledgerGlobalAuditCounts = useMemo(() => {
+    let verified = 0;
+    let unverified = 0;
+    let onlyOther = 0;
+    for (const tx of transactions) {
+      if (tx.isManualOverride) {
+        verified++;
+      } else {
+        unverified++;
+        if (tx.category === 'Other') {
+          onlyOther++;
+        }
+      }
+    }
+    return { verified, unverified, onlyOther };
+  }, [transactions]);
+
   // Period window & transactions in window
   const periodWindow = useMemo(
     () =>
@@ -254,13 +312,21 @@ export function ExpensesPage() {
 
   // Mode tab counts across selected period
   const modeCounts = useMemo(() => {
+    let unverified = 0;
+    let needsReview = 0;
     let expense = 0;
     let income = 0;
     let offset = 0;
     let excluded = 0;
-    let uncategorized = 0;
 
     for (const tx of periodTransactions) {
+      if (!tx.isManualOverride) {
+        unverified++;
+      }
+      if (isTransactionNeedsReview(tx)) {
+        needsReview++;
+      }
+
       if (tx.isExcluded || tx.direction === 'transfer') {
         excluded++;
       } else if (tx.direction === 'expense') {
@@ -270,18 +336,16 @@ export function ExpensesPage() {
       } else if (tx.direction === 'offset') {
         offset++;
       }
-      if (tx.category === 'Other' && !tx.isManualOverride && !tx.isExcluded) {
-        uncategorized++;
-      }
     }
 
     return {
       all: periodTransactions.length,
+      unverified,
+      needsReview,
       expense,
       income,
       offset,
       excluded,
-      uncategorized,
     };
   }, [periodTransactions]);
 
@@ -294,6 +358,12 @@ export function ExpensesPage() {
         return false;
       }
 
+      if (modeFilter === 'unverified' && tx.isManualOverride) {
+        return false;
+      }
+      if (modeFilter === 'needs_review' && !isTransactionNeedsReview(tx)) {
+        return false;
+      }
       if (modeFilter === 'expense' && (tx.isExcluded || tx.direction !== 'expense')) {
         return false;
       }
@@ -304,12 +374,6 @@ export function ExpensesPage() {
         return false;
       }
       if (modeFilter === 'excluded' && !tx.isExcluded && tx.direction !== 'transfer') {
-        return false;
-      }
-      if (
-        modeFilter === 'uncategorized' &&
-        !(tx.category === 'Other' && !tx.isManualOverride && !tx.isExcluded)
-      ) {
         return false;
       }
 
@@ -327,6 +391,47 @@ export function ExpensesPage() {
       return true;
     });
   }, [categoryFilter, modeFilter, periodTransactions, searchQuery]);
+
+  // Grouped merchants for Group by Merchant view
+  const merchantGroups = useMemo(
+    () => groupTransactionsByMerchant(filteredTransactions),
+    [filteredTransactions]
+  );
+
+  // Visible selected transactions in current filtered list
+  const visibleSelectedTxs = useMemo(
+    () => filteredTransactions.filter((tx) => selectedIds.has(tx.id)),
+    [filteredTransactions, selectedIds]
+  );
+
+  const allVisibleSelected =
+    filteredTransactions.length > 0 &&
+    visibleSelectedTxs.length === filteredTransactions.length;
+
+  const toggleSelectTx = (id: string) => {
+    setSelectedIds((prev) => {
+      const next = new Set(prev);
+      if (next.has(id)) next.delete(id);
+      else next.add(id);
+      return next;
+    });
+  };
+
+  const toggleSelectAllVisible = () => {
+    if (allVisibleSelected) {
+      setSelectedIds((prev) => {
+        const next = new Set(prev);
+        for (const tx of filteredTransactions) next.delete(tx.id);
+        return next;
+      });
+    } else {
+      setSelectedIds((prev) => {
+        const next = new Set(prev);
+        for (const tx of filteredTransactions) next.add(tx.id);
+        return next;
+      });
+    }
+  };
 
   // Actions
   const handleStartConnect = async () => {
@@ -356,6 +461,22 @@ export function ExpensesPage() {
     }
   };
 
+  const handleRunReanalyze = async () => {
+    setReanalyzing(true);
+    try {
+      const res = await api.reanalyzePkoTransactions(reanalyzeScope);
+      setReanalyzeModalOpen(false);
+      await loadTransactionsAndRules();
+      pushToast(
+        `Re-analyzed ${res.totalEvaluated} unverified row(s) · ${res.rulesMatchedCount} rule matches, ${res.geminiCategorizedCount} AI · ${res.stillNeedsReviewCount} left in review`
+      );
+    } catch (err) {
+      pushToast(err instanceof Error ? err.message : 'Failed to re-analyze transactions', 'error');
+    } finally {
+      setReanalyzing(false);
+    }
+  };
+
   const handlePatchTransaction = async (
     tx: PkoTransaction,
     patch: {
@@ -372,7 +493,11 @@ export function ExpensesPage() {
       const updated = await api.updatePkoTransaction(tx.id, patch);
       setTransactions((prev) => prev.map((r) => (r.id === updated.id ? updated : r)));
 
-      if (offerRule && updated.merchantName.trim().length >= 2) {
+      if (
+        offerRule &&
+        updated.merchantName.trim().length >= 2 &&
+        !isPaymentGatewayName(updated.merchantName)
+      ) {
         setRulePrompt({
           merchantPattern: updated.merchantName.trim(),
           category: updated.category,
@@ -382,6 +507,181 @@ export function ExpensesPage() {
       }
     } catch (err) {
       pushToast(err instanceof Error ? err.message : 'Failed to update transaction', 'error');
+    }
+  };
+
+  const handleApplyMerchantGroupAction = async (
+    group: MerchantTriageGroup,
+    patch: {
+      category: ExpenseCategory;
+      direction: ExpenseDirection;
+      isExcluded: boolean;
+    },
+    saveAsRule: boolean
+  ) => {
+    setBusyGroupKey(group.groupKey);
+    try {
+      const res = await api.bulkUpdatePkoTransactions({
+        ids: group.transactions.map((t) => t.id),
+        patch,
+        saveRule:
+          saveAsRule && !group.isPaymentGateway
+            ? {
+                matchPattern: group.merchantName,
+                cleanMerchantName: group.merchantName,
+              }
+            : null,
+      });
+      await loadTransactionsAndRules();
+      pushToast(
+        `Verified ${res.updatedCount} "${group.merchantName}" tx(s) as ${patch.isExcluded ? 'Ignored / Transfer' : patch.category}${res.ruleSaved ? ' & saved rule' : ''}`
+      );
+    } catch (err) {
+      pushToast(err instanceof Error ? err.message : 'Bulk update failed', 'error');
+    } finally {
+      setBusyGroupKey(null);
+    }
+  };
+
+  const handleApplyQuickTriage = async (
+    tx: PkoTransaction,
+    patch: {
+      category: ExpenseCategory;
+      direction: ExpenseDirection;
+      isExcluded: boolean;
+    },
+    applyToMatchingMerchant: boolean
+  ) => {
+    try {
+      if (applyToMatchingMerchant && !isPaymentGatewayName(tx.merchantName)) {
+        const norm = tx.merchantName.trim().toLowerCase();
+        const matchingIds = transactions
+          .filter(
+            (r) =>
+              r.id === tx.id ||
+              (!r.isManualOverride &&
+                r.creditDebitIndicator === tx.creditDebitIndicator &&
+                r.merchantName.trim().toLowerCase() === norm)
+          )
+          .map((r) => r.id);
+
+        const res = await api.bulkUpdatePkoTransactions({
+          ids: matchingIds,
+          patch,
+          saveRule: {
+            matchPattern: tx.merchantName.trim(),
+            cleanMerchantName: tx.merchantName.trim(),
+          },
+        });
+        await loadTransactionsAndRules();
+        if (res.updatedCount > 1) {
+          pushToast(
+            `Verified ${res.updatedCount} "${tx.merchantName}" transactions & saved rule`
+          );
+        }
+      } else {
+        const updated = await api.updatePkoTransaction(tx.id, patch);
+        setTransactions((prev) => prev.map((r) => (r.id === updated.id ? updated : r)));
+      }
+    } catch (err) {
+      pushToast(err instanceof Error ? err.message : 'Failed to save triage choice', 'error');
+    }
+  };
+
+  const handleBulkVerifySelected = async () => {
+    if (visibleSelectedTxs.length === 0) return;
+    setApplyingBulk(true);
+    try {
+      const ids = visibleSelectedTxs.map((t) => t.id);
+      const res = await api.bulkUpdatePkoTransactions({
+        ids,
+        patch: {},
+      });
+      setSelectedIds(new Set());
+      await loadTransactionsAndRules();
+      pushToast(`Marked ${res.updatedCount} transaction(s) as verified`);
+    } catch (err) {
+      pushToast(err instanceof Error ? err.message : 'Bulk verify failed', 'error');
+    } finally {
+      setApplyingBulk(false);
+    }
+  };
+
+  const handleBulkIgnoreSelected = async () => {
+    if (visibleSelectedTxs.length === 0) return;
+    setApplyingBulk(true);
+    try {
+      const ids = visibleSelectedTxs.map((t) => t.id);
+      const res = await api.bulkUpdatePkoTransactions({
+        ids,
+        patch: {
+          category: 'Internal / Transfer',
+          direction: 'transfer',
+          isExcluded: true,
+        },
+      });
+      setSelectedIds(new Set());
+      await loadTransactionsAndRules();
+      pushToast(`Marked ${res.updatedCount} transaction(s) as Ignored / Transfer`);
+    } catch (err) {
+      pushToast(err instanceof Error ? err.message : 'Bulk update failed', 'error');
+    } finally {
+      setApplyingBulk(false);
+    }
+  };
+
+  const handleBulkApplyCategorySelected = async () => {
+    if (visibleSelectedTxs.length === 0) return;
+    setApplyingBulk(true);
+    try {
+      if (bulkCategory === 'Internal / Transfer') {
+        await handleBulkIgnoreSelected();
+        return;
+      }
+
+      const debitIds = visibleSelectedTxs
+        .filter((t) => t.creditDebitIndicator === 'DBIT')
+        .map((t) => t.id);
+      const creditIds = visibleSelectedTxs
+        .filter((t) => t.creditDebitIndicator === 'CRDT')
+        .map((t) => t.id);
+
+      let totalUpdated = 0;
+
+      if (debitIds.length > 0) {
+        const debitCat: ExpenseCategory =
+          bulkCategory === 'Salary & Income' ? 'Other' : bulkCategory;
+        const res = await api.bulkUpdatePkoTransactions({
+          ids: debitIds,
+          patch: {
+            category: debitCat,
+            direction: 'expense',
+            isExcluded: false,
+          },
+        });
+        totalUpdated += res.updatedCount;
+      }
+
+      if (creditIds.length > 0) {
+        const isIncomeCat = bulkCategory === 'Salary & Income';
+        const res = await api.bulkUpdatePkoTransactions({
+          ids: creditIds,
+          patch: {
+            category: bulkCategory,
+            direction: isIncomeCat ? 'income' : 'offset',
+            isExcluded: false,
+          },
+        });
+        totalUpdated += res.updatedCount;
+      }
+
+      setSelectedIds(new Set());
+      await loadTransactionsAndRules();
+      pushToast(`Updated ${totalUpdated} transaction(s) to ${bulkCategory}`);
+    } catch (err) {
+      pushToast(err instanceof Error ? err.message : 'Bulk category update failed', 'error');
+    } finally {
+      setApplyingBulk(false);
     }
   };
 
@@ -399,7 +699,7 @@ export function ExpensesPage() {
       setRulePrompt(null);
       await loadTransactionsAndRules();
       pushToast(
-        `Rule saved for "${res.rule.matchPattern}" (${res.retroactivelyUpdatedCount} past rows updated)`
+        `Rule saved for "${res.rule.matchPattern}" (${res.retroactivelyUpdatedCount} unverified rows updated)`
       );
     } catch (err) {
       pushToast(err instanceof Error ? err.message : 'Failed to create rule', 'error');
@@ -426,7 +726,7 @@ export function ExpensesPage() {
       setNewRuleExcluded(false);
       await loadTransactionsAndRules();
       pushToast(
-        `Rule created (${res.retroactivelyUpdatedCount} non-overridden rows updated)`
+        `Rule created (${res.retroactivelyUpdatedCount} unverified rows updated)`
       );
     } catch (err) {
       pushToast(err instanceof Error ? err.message : 'Failed to save rule', 'error');
@@ -451,23 +751,41 @@ export function ExpensesPage() {
 
   return (
     <div className="space-y-5">
-      {/* Page Title + Rules Button */}
+      {/* Page Title + Re-Analyze AI + Rules Buttons */}
       <div className="flex flex-wrap items-center justify-between gap-3">
         <div>
           <h1 className="text-xl font-semibold tracking-tight">Expenses &amp; Cashflow</h1>
           <p className="text-xs text-[var(--text-secondary)] mt-0.5">
-            PKO Bank Polski PSD2 ledger · BLIK friend-split &amp; refund netting · Strict snapshot isolation
+            PKO Bank Polski PSD2 ledger · Bill-split &amp; refund netting · Strict snapshot isolation
           </p>
         </div>
 
-        <Button
-          id="open-rules-manager-btn"
-          variant="secondary"
-          onClick={() => setRulesModalOpen(true)}
-        >
-          <SlidersHorizontal className="w-4 h-4" />
-          <span>Rules ({rules.length})</span>
-        </Button>
+        <div className="flex flex-wrap items-center gap-2">
+          <Button
+            id="open-reanalyze-ai-btn"
+            variant="secondary"
+            disabled={transactions.length === 0 || reanalyzing}
+            onClick={() => setReanalyzeModalOpen(true)}
+            title="Re-clean Polish merchants and re-run Rules + Gemini AI on unverified rows"
+          >
+            <Sparkles className="w-4 h-4 text-[var(--accent-primary)]" />
+            <span>
+              Re-Analyze AI
+              {ledgerGlobalAuditCounts.unverified > 0
+                ? ` (${ledgerGlobalAuditCounts.unverified})`
+                : ''}
+            </span>
+          </Button>
+
+          <Button
+            id="open-rules-manager-btn"
+            variant="secondary"
+            onClick={() => setRulesModalOpen(true)}
+          >
+            <SlidersHorizontal className="w-4 h-4" />
+            <span>Rules ({rules.length})</span>
+          </Button>
+        </div>
       </div>
 
       {/* 1. Sync & Consent Health Strip */}
@@ -692,12 +1010,12 @@ export function ExpensesPage() {
         </div>
       </div>
 
-      {/* 3. Four Cashflow KPI Cards (With Offset Netting Math) */}
+      {/* 3. Four Cashflow KPI Cards (With Refund & Bill-Split Netting Math) */}
       <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-4">
         {/* KPI 1: Real Net Spending */}
         <Card
           className="p-4 flex flex-col justify-between space-y-2"
-          title={`Gross Spending: ${formatMoney(toDisplayAmount(kpisPln.grossSpending), displayCurrency)} − BLIK/Refund Offsets: ${formatMoney(toDisplayAmount(kpisPln.offsetTotal), displayCurrency)}`}
+          title={`Gross Spending: ${formatMoney(toDisplayAmount(kpisPln.grossSpending), displayCurrency)} − Refunds & Bill Splits: ${formatMoney(toDisplayAmount(kpisPln.offsetTotal), displayCurrency)}`}
         >
           <div className="flex items-center justify-between text-xs text-[var(--text-secondary)]">
             <span>Real Net Spending</span>
@@ -734,7 +1052,7 @@ export function ExpensesPage() {
                 currency={displayCurrency}
                 compact
               />{' '}
-              − Offsets{' '}
+              − Refunds/Splits{' '}
               <MoneyValue
                 amount={toDisplayAmount(kpisPln.offsetTotal)}
                 currency={displayCurrency}
@@ -761,7 +1079,7 @@ export function ExpensesPage() {
           </div>
 
           <div className="text-[11px] text-[var(--text-muted)]">
-            Excludes BLIK friend-splits &amp; internal transfers
+            Excludes bill splits, refunds &amp; own transfers
           </div>
         </Card>
 
@@ -794,10 +1112,10 @@ export function ExpensesPage() {
           </div>
         </Card>
 
-        {/* KPI 4: Excluded & Transfers */}
+        {/* KPI 4: Ignored & Transfers */}
         <Card className="p-4 flex flex-col justify-between space-y-2">
           <div className="flex items-center justify-between text-xs text-[var(--text-secondary)]">
-            <span>Excluded &amp; Transfers</span>
+            <span>Ignored &amp; Transfers</span>
             <span className="text-[11px] text-[var(--text-muted)] tabular-nums">
               {kpisPln.excludedCount} tx
             </span>
@@ -811,7 +1129,7 @@ export function ExpensesPage() {
           </div>
 
           <div className="text-[11px] text-[var(--text-muted)]">
-            Own savings, brokerage &amp; Revolut top-ups
+            Own savings, brokerage moves &amp; debt IOUs
           </div>
         </Card>
       </div>
@@ -823,7 +1141,7 @@ export function ExpensesPage() {
             <div>
               <h2 className="text-sm font-semibold">Net Spending by Category</h2>
               <p className="text-xs text-[var(--text-secondary)] mt-0.5">
-                BLIK reimbursements &amp; refunds net directly against their category · Click any bar to filter ledger
+                Store refunds &amp; friend bill-splits subtract directly from their category · Click any bar to filter
               </p>
             </div>
             {categoryFilter !== 'ALL' && (
@@ -922,13 +1240,16 @@ export function ExpensesPage() {
                         {cat.sharePct.toFixed(1)}% · {cat.txCount} tx
                       </span>
                       {cat.offsetAmount > 0 && (
-                        <span className="text-[var(--fx-accent)]">
+                        <span
+                          className="text-[var(--fx-accent)]"
+                          title="Reduced by store refunds or friend bill-splits in this category"
+                        >
                           −
                           <MoneyValue
                             amount={toDisplayAmount(cat.offsetAmount)}
                             currency={displayCurrency}
                           />{' '}
-                          offset
+                          refund/split
                         </span>
                       )}
                     </div>
@@ -948,7 +1269,7 @@ export function ExpensesPage() {
             <span>
               Always apply{' '}
               <strong className="text-[var(--text-primary)]">{rulePrompt.category}</strong> (
-              {rulePrompt.isExcluded ? 'Excluded' : rulePrompt.direction}) to{' '}
+              {formatPlainModeLabel(rulePrompt.direction, rulePrompt.isExcluded)}) to{' '}
               <strong className="text-[var(--text-primary)]">
                 &ldquo;{rulePrompt.merchantPattern}&rdquo;
               </strong>
@@ -978,214 +1299,237 @@ export function ExpensesPage() {
         </div>
       )}
 
-      {/* 5. Interactive Ledger & Rule Engine */}
-      <Card className="p-0 overflow-hidden">
-        {/* Filter Toolbar */}
-        <div className="p-4 border-b border-[var(--border-subtle)] space-y-3">
-          <div className="flex flex-wrap items-center justify-between gap-3">
-            {/* Search Input */}
-            <div className="relative flex-1 min-w-[220px]">
-              <Search className="w-3.5 h-3.5 text-[var(--text-muted)] absolute left-3 top-1/2 -translate-y-1/2" />
-              <input
-                id="expenses-search-input"
-                type="text"
-                value={searchQuery}
-                onChange={(e) => setSearchQuery(e.target.value)}
-                placeholder="Search merchant, raw PKO remittance, note, or amount..."
-                className="wp-input w-full h-9 pl-8.5 pr-8 text-xs"
-              />
-              {searchQuery && (
-                <button
-                  type="button"
-                  onClick={() => setSearchQuery('')}
-                  className="absolute right-2.5 top-1/2 -translate-y-1/2 text-[var(--text-muted)] hover:text-[var(--text-primary)] cursor-pointer"
-                >
-                  <X className="w-3.5 h-3.5" />
-                </button>
+      {/* 5. Interactive Ledger, Merchant Bulk Triage & Keyboard Quick Triage */}
+      <div className="space-y-3">
+        {/* View Mode Bar */}
+        <div className="flex flex-wrap items-center justify-between gap-3">
+          <div className="inline-flex flex-wrap items-center gap-1 p-1 rounded-xl bg-[var(--bg-surface)] border border-[var(--border-subtle)]">
+            <button
+              id="ledger-view-list-btn"
+              type="button"
+              onClick={() => setLedgerView('list')}
+              className={cn(
+                'inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg text-xs font-semibold transition-colors cursor-pointer tabular-nums',
+                ledgerView === 'list'
+                  ? 'bg-[var(--bg-elevated)] text-[var(--text-primary)] shadow-xs'
+                  : 'text-[var(--text-muted)] hover:text-[var(--text-primary)]'
               )}
-            </div>
-
-            {/* Category Selector */}
-            <select
-              id="expenses-category-filter"
-              value={categoryFilter}
-              onChange={(e) =>
-                setCategoryFilter(e.target.value as 'ALL' | ExpenseCategory)
-              }
-              className="wp-input h-9 px-3 text-xs min-w-[180px]"
             >
-              <option value="ALL">All Categories</option>
-              {EXPENSE_CATEGORIES.map((cat) => (
-                <option key={cat} value={cat}>
-                  {cat}
-                </option>
-              ))}
-            </select>
-          </div>
+              <List className="w-3.5 h-3.5" />
+              <span>Transactions ({filteredTransactions.length})</span>
+            </button>
 
-          {/* Mode Filter Tabs */}
-          <div className="flex flex-wrap items-center gap-1.5">
-            {(
-              [
-                { key: 'all', label: 'All', count: modeCounts.all },
-                { key: 'expense', label: 'Expenses', count: modeCounts.expense },
-                { key: 'income', label: 'Income', count: modeCounts.income },
-                { key: 'offset', label: 'Offsets / Splits', count: modeCounts.offset },
-                { key: 'excluded', label: 'Excluded / Transfers', count: modeCounts.excluded },
-                { key: 'uncategorized', label: 'Uncategorized', count: modeCounts.uncategorized },
-              ] as const
-            ).map((tab) => (
-              <button
-                key={tab.key}
-                type="button"
-                onClick={() => setModeFilter(tab.key)}
-                className={cn(
-                  'px-2.5 py-1 rounded-lg text-xs font-medium border transition-colors cursor-pointer tabular-nums',
-                  modeFilter === tab.key
-                    ? 'bg-[var(--bg-elevated)] text-[var(--text-primary)] border-[var(--border-strong)]'
-                    : 'bg-transparent text-[var(--text-muted)] hover:text-[var(--text-primary)] border-transparent hover:bg-[var(--bg-elevated)]/40'
-                )}
-              >
-                {tab.label} ({tab.count})
-              </button>
-            ))}
-          </div>
-        </div>
+            <button
+              id="ledger-view-merchants-btn"
+              type="button"
+              onClick={() => setLedgerView('merchants')}
+              className={cn(
+                'inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg text-xs font-semibold transition-colors cursor-pointer tabular-nums',
+                ledgerView === 'merchants'
+                  ? 'bg-[var(--bg-elevated)] text-[var(--text-primary)] shadow-xs'
+                  : 'text-[var(--text-muted)] hover:text-[var(--text-primary)]'
+              )}
+            >
+              <Layers className="w-3.5 h-3.5" />
+              <span>Group by Merchant ({merchantGroups.length})</span>
+            </button>
 
-        {/* Transactions Table / Rows */}
-        {loadingTx ? (
-          <div className="p-10 text-center text-xs text-[var(--text-muted)]">
-            Loading PKO ledger...
-          </div>
-        ) : filteredTransactions.length === 0 ? (
-          <div className="p-10 text-center space-y-2">
-            <p className="text-xs text-[var(--text-muted)]">
-              {transactions.length === 0
-                ? 'No synced PKO Bank Polski transactions yet. Connect your PKO account above or run a sync.'
-                : 'No transactions match the current period and filter criteria.'}
-            </p>
-          </div>
-        ) : (
-          <div className="divide-y divide-[var(--border-subtle)]">
-            {filteredTransactions.map((tx) => {
-              const isExpanded = expandedTxId === tx.id;
-              const isTransferOrExcluded = tx.isExcluded || tx.direction === 'transfer';
-              const activeMode: 'expense' | 'income' | 'offset' | 'transfer' =
-                isTransferOrExcluded ? 'transfer' : tx.direction;
-
-              return (
-                <div
-                  key={tx.id}
+            <button
+              id="ledger-view-triage-btn"
+              type="button"
+              onClick={() => setLedgerView('triage')}
+              className={cn(
+                'inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg text-xs font-semibold transition-colors cursor-pointer tabular-nums',
+                ledgerView === 'triage'
+                  ? 'bg-[var(--bg-elevated)] text-[var(--text-primary)] shadow-xs'
+                  : 'text-[var(--text-muted)] hover:text-[var(--text-primary)]'
+              )}
+            >
+              <Keyboard className="w-3.5 h-3.5" />
+              <span>Quick Triage</span>
+              {modeCounts.unverified > 0 && (
+                <span
                   className={cn(
-                    'transition-colors',
-                    isTransferOrExcluded && 'opacity-65',
-                    isExpanded && 'bg-[var(--bg-elevated)]/30'
+                    'px-1.5 py-0.2 rounded-full text-[10px] font-bold',
+                    modeCounts.needsReview > 0
+                      ? 'bg-amber-500/20 text-amber-400'
+                      : 'bg-sky-500/20 text-sky-400'
                   )}
                 >
-                  {/* Primary Row */}
-                  <div className="px-4 py-3 flex flex-col lg:flex-row lg:items-center justify-between gap-3 text-xs">
-                    {/* Left: Expand Trigger + Date + Merchant + Meta Badges */}
-                    <div className="flex items-start gap-2.5 min-w-0 flex-1">
-                      <button
-                        type="button"
-                        onClick={() => {
-                          if (isExpanded) {
-                            setExpandedTxId(null);
-                          } else {
-                            setExpandedTxId(tx.id);
-                            setNoteDrafts((p) => ({ ...p, [tx.id]: tx.userNote ?? '' }));
-                            setMerchantDrafts((p) => ({ ...p, [tx.id]: tx.merchantName }));
-                          }
-                        }}
-                        aria-label="Toggle transaction details"
-                        className="mt-0.5 p-1 rounded text-[var(--text-muted)] hover:text-[var(--text-primary)] hover:bg-[var(--bg-elevated)] cursor-pointer shrink-0"
-                      >
-                        {isExpanded ? (
-                          <ChevronDown className="w-3.5 h-3.5" />
-                        ) : (
-                          <ChevronRight className="w-3.5 h-3.5" />
-                        )}
-                      </button>
+                  {modeCounts.unverified}
+                </span>
+              )}
+            </button>
+          </div>
 
-                      <div className="min-w-0 flex-1">
-                        <div className="flex flex-wrap items-center gap-2">
-                          <span
-                            className="w-2 h-2 rounded-full shrink-0"
-                            style={{
-                              backgroundColor: CATEGORY_COLORS[tx.category] ?? '#94a3b8',
-                            }}
-                          />
-                          <button
-                            type="button"
-                            onClick={() =>
-                              setExpandedTxId((curr) => (curr === tx.id ? null : tx.id))
-                            }
-                            className="font-semibold text-[var(--text-primary)] hover:underline text-left truncate max-w-[260px] cursor-pointer"
-                          >
-                            {tx.merchantName}
-                          </button>
+          {modeCounts.unverified > 0 && ledgerView === 'list' && (
+            <div className="text-xs text-[var(--text-secondary)] flex flex-wrap items-center gap-2">
+              <span className="tabular-nums">
+                {modeCounts.needsReview > 0 ? (
+                  <>
+                    <strong className="text-amber-400">{modeCounts.needsReview}</strong> unsure / &ldquo;Other&rdquo; ·{' '}
+                  </>
+                ) : null}
+                <strong className="text-[var(--text-primary)]">{modeCounts.unverified}</strong> unverified by you
+              </span>
+              <button
+                type="button"
+                onClick={() => setLedgerView('merchants')}
+                className="text-[var(--accent-primary)] hover:underline font-medium cursor-pointer"
+              >
+                Bulk fix by merchant →
+              </button>
+            </div>
+          )}
+        </div>
 
-                          {tx.direction === 'offset' && !tx.isExcluded && (
-                            <Badge tone="fx">Offset Split</Badge>
-                          )}
-                          {isTransferOrExcluded && (
-                            <Badge tone="neutral">
-                              <ArrowLeftRight className="w-2.5 h-2.5" />
-                              Excluded
-                            </Badge>
-                          )}
-                          {tx.isRecurring && (
-                            <Badge tone="sky">
-                              <Repeat className="w-2.5 h-2.5" />
-                              Recurring
-                            </Badge>
-                          )}
-                          {tx.isManualOverride && (
-                            <span className="text-[10px] text-[var(--text-muted)]">Manual</span>
-                          )}
-                        </div>
+        {/* Dedicated Keyboard Flashcard View */}
+        {ledgerView === 'triage' ? (
+          <QuickTriageCard
+            transactions={periodTransactions}
+            displayCurrency={displayCurrency}
+            toDisplayAmount={toDisplayAmount}
+            onApplyTriage={handleApplyQuickTriage}
+          />
+        ) : (
+          <Card className="p-0 overflow-hidden">
+            {/* Shared Filter Toolbar for Transactions & Group by Merchant */}
+            <div className="p-4 border-b border-[var(--border-subtle)] space-y-3">
+              <div className="flex flex-wrap items-center justify-between gap-3">
+                {/* Search Input */}
+                <div className="relative flex-1 min-w-[220px]">
+                  <Search className="w-3.5 h-3.5 text-[var(--text-muted)] absolute left-3 top-1/2 -translate-y-1/2" />
+                  <input
+                    id="expenses-search-input"
+                    type="text"
+                    value={searchQuery}
+                    onChange={(e) => setSearchQuery(e.target.value)}
+                    placeholder="Search merchant, raw PKO remittance, note, or amount..."
+                    className="wp-input w-full h-9 pl-8.5 pr-8 text-xs"
+                  />
+                  {searchQuery && (
+                    <button
+                      type="button"
+                      onClick={() => setSearchQuery('')}
+                      className="absolute right-2.5 top-1/2 -translate-y-1/2 text-[var(--text-muted)] hover:text-[var(--text-primary)] cursor-pointer"
+                    >
+                      <X className="w-3.5 h-3.5" />
+                    </button>
+                  )}
+                </div>
 
-                        <div className="flex flex-wrap items-center gap-2 text-[11px] text-[var(--text-muted)] mt-0.5">
-                          <span className="font-mono-num">{formatDisplayDate(tx.bookingDate)}</span>
-                          {tx.userNote ? (
-                            <span className="text-[var(--text-secondary)] truncate max-w-[300px]">
-                              · {tx.userNote}
-                            </span>
-                          ) : tx.rawRemittance ? (
-                            <span className="truncate max-w-[320px]">
-                              · {tx.rawRemittance}
-                            </span>
-                          ) : null}
-                        </div>
-                      </div>
-                    </div>
+                {/* Category Selector */}
+                <select
+                  id="expenses-category-filter"
+                  value={categoryFilter}
+                  onChange={(e) =>
+                    setCategoryFilter(e.target.value as 'ALL' | ExpenseCategory)
+                  }
+                  className="wp-input h-9 px-3 text-xs min-w-[180px]"
+                >
+                  <option value="ALL">All Categories</option>
+                  {EXPENSE_CATEGORIES.map((cat) => (
+                    <option key={cat} value={cat}>
+                      {cat}
+                    </option>
+                  ))}
+                </select>
+              </div>
 
-                    {/* Right: Inline Category Select + Quick 4-Mode Toggle + Amount */}
-                    <div className="flex flex-wrap items-center justify-between lg:justify-end gap-2.5 pl-7 lg:pl-0">
+              {/* Plain-English Mode Filter Tabs */}
+              <div className="flex flex-wrap items-center gap-1.5">
+                {(
+                  [
+                    { key: 'all', label: 'All', count: modeCounts.all },
+                    {
+                      key: 'unverified',
+                      label: 'Unverified (Audit AI)',
+                      count: modeCounts.unverified,
+                    },
+                    {
+                      key: 'needs_review',
+                      label: 'Needs Review',
+                      count: modeCounts.needsReview,
+                    },
+                    { key: 'expense', label: 'Expenses', count: modeCounts.expense },
+                    { key: 'income', label: 'Income', count: modeCounts.income },
+                    {
+                      key: 'offset',
+                      label: 'Refunds & Splits',
+                      count: modeCounts.offset,
+                    },
+                    {
+                      key: 'excluded',
+                      label: 'Ignored / Transfers',
+                      count: modeCounts.excluded,
+                    },
+                  ] as const
+                ).map((tab) => (
+                  <button
+                    key={tab.key}
+                    type="button"
+                    onClick={() => setModeFilter(tab.key)}
+                    className={cn(
+                      'px-2.5 py-1 rounded-lg text-xs font-medium border transition-colors cursor-pointer tabular-nums',
+                      modeFilter === tab.key
+                        ? 'bg-[var(--bg-elevated)] text-[var(--text-primary)] border-[var(--border-strong)]'
+                        : 'bg-transparent text-[var(--text-muted)] hover:text-[var(--text-primary)] border-transparent hover:bg-[var(--bg-elevated)]/40'
+                    )}
+                  >
+                    {tab.label} ({tab.count})
+                  </button>
+                ))}
+              </div>
+            </div>
+
+            {loadingTx ? (
+              <div className="p-10 text-center text-xs text-[var(--text-muted)]">
+                Loading PKO ledger...
+              </div>
+            ) : ledgerView === 'merchants' ? (
+              <MerchantGroupTriage
+                groups={merchantGroups}
+                displayCurrency={displayCurrency}
+                toDisplayAmount={toDisplayAmount}
+                busyGroupKey={busyGroupKey}
+                onApplyGroupAction={handleApplyMerchantGroupAction}
+                onUpdateSingleTx={(tx, patch) => handlePatchTransaction(tx, patch, false)}
+              />
+            ) : filteredTransactions.length === 0 ? (
+              <div className="p-10 text-center space-y-2">
+                <p className="text-xs text-[var(--text-muted)]">
+                  {transactions.length === 0
+                    ? 'No synced PKO Bank Polski transactions yet. Connect your PKO account above or run a sync.'
+                    : 'No transactions match the current period and filter criteria.'}
+                </p>
+              </div>
+            ) : (
+              <div>
+                {/* Select All & Multi-Select Bulk Action Bar */}
+                <div className="px-4 py-2 bg-[var(--bg-elevated)]/45 border-b border-[var(--border-subtle)] flex flex-wrap items-center justify-between gap-2.5 text-xs">
+                  <label className="inline-flex items-center gap-2 cursor-pointer select-none text-[var(--text-secondary)] hover:text-[var(--text-primary)]">
+                    <input
+                      type="checkbox"
+                      checked={allVisibleSelected}
+                      onChange={toggleSelectAllVisible}
+                      className="rounded border-[var(--border-strong)] accent-[var(--accent-primary)] cursor-pointer"
+                    />
+                    <span className="tabular-nums">
+                      {visibleSelectedTxs.length > 0
+                        ? `${visibleSelectedTxs.length} selected`
+                        : `Select visible (${filteredTransactions.length})`}
+                    </span>
+                  </label>
+
+                  {visibleSelectedTxs.length > 0 && (
+                    <div className="flex flex-wrap items-center gap-2">
                       <select
-                        aria-label="Transaction category"
-                        value={tx.category}
-                        onChange={(e) => {
-                          const nextCat = e.target.value as ExpenseCategory;
-                          const nextIsTransfer = nextCat === 'Internal / Transfer';
-                          void handlePatchTransaction(
-                            tx,
-                            {
-                              category: nextCat,
-                              ...(nextIsTransfer
-                                ? { direction: 'transfer', isExcluded: true }
-                                : tx.direction === 'transfer'
-                                  ? {
-                                      direction:
-                                        tx.creditDebitIndicator === 'CRDT' ? 'income' : 'expense',
-                                      isExcluded: false,
-                                    }
-                                  : {}),
-                            },
-                            true
-                          );
-                        }}
-                        className="wp-input h-8 px-2 text-xs max-w-[170px]"
+                        aria-label="Bulk assign category"
+                        value={bulkCategory}
+                        onChange={(e) =>
+                          setBulkCategory(e.target.value as ExpenseCategory)
+                        }
+                        className="wp-input h-7.5 px-2 text-xs"
                       >
                         {EXPENSE_CATEGORIES.map((cat) => (
                           <option key={cat} value={cat}>
@@ -1194,200 +1538,708 @@ export function ExpensesPage() {
                         ))}
                       </select>
 
-                      {/* Quick Mode Toggle */}
-                      <div className="inline-flex items-center p-0.5 rounded-lg bg-[var(--bg-elevated)] border border-[var(--border-subtle)] text-[11px]">
-                        {(
-                          [
-                            { mode: 'expense', label: 'Expense' },
-                            { mode: 'income', label: 'Income' },
-                            { mode: 'offset', label: 'Offset' },
-                            { mode: 'transfer', label: 'Exclude' },
-                          ] as const
-                        ).map((m) => (
-                          <button
-                            key={m.mode}
-                            type="button"
-                            onClick={() => {
-                              const preset = deriveModePresetChanges(m.mode, tx.category);
-                              void handlePatchTransaction(tx, preset, true);
-                            }}
-                            className={cn(
-                              'px-2 py-0.5 rounded-md font-medium transition-colors cursor-pointer',
-                              activeMode === m.mode
-                                ? 'bg-[var(--bg-surface)] text-[var(--text-primary)] shadow-xs'
-                                : 'text-[var(--text-muted)] hover:text-[var(--text-primary)]'
-                            )}
-                          >
-                            {m.label}
-                          </button>
-                        ))}
-                      </div>
-
-                      {/* Signed Display Amount */}
-                      <div
-                        className={cn(
-                          'w-28 text-right font-mono-num font-semibold text-sm shrink-0',
-                          isTransferOrExcluded
-                            ? 'text-[var(--text-muted)] line-through'
-                            : tx.direction === 'income'
-                              ? 'text-[var(--positive)]'
-                              : tx.direction === 'offset'
-                                ? 'text-[var(--fx-accent)]'
-                                : 'text-[var(--text-primary)]'
-                        )}
+                      <Button
+                        size="sm"
+                        variant="primary"
+                        disabled={applyingBulk}
+                        onClick={() => void handleBulkApplyCategorySelected()}
                       >
-                        <MoneyValue
-                          amount={toDisplayAmount(tx.signedAmount)}
-                          currency={displayCurrency}
-                          signed
-                        />
-                      </div>
-                    </div>
-                  </div>
+                        Apply Category
+                      </Button>
 
-                  {/* Expanded Raw PKO Details + Inline Note + Rule Trigger */}
-                  {isExpanded && (
-                    <div className="px-5 pb-4 pt-2 border-t border-[var(--border-subtle)]/60 bg-[var(--bg-elevated)]/40 space-y-3 text-xs">
-                      <div className="grid grid-cols-1 md:grid-cols-2 gap-3">
-                        <div className="space-y-1">
-                          <div className="text-[11px] font-medium text-[var(--text-muted)]">
-                            Raw PKO Remittance
-                          </div>
-                          <div className="wp-panel p-2.5 font-mono-num text-[11px] text-[var(--text-secondary)] break-words">
-                            {tx.rawRemittance || '—'}
-                          </div>
-                        </div>
+                      <Button
+                        size="sm"
+                        variant="secondary"
+                        disabled={applyingBulk}
+                        onClick={() => void handleBulkVerifySelected()}
+                        title="Confirm current categories on selected rows and lock them against AI overwrites"
+                      >
+                        <CheckCheck className="w-3.5 h-3.5 text-[var(--positive)]" />
+                        <span>Verify &amp; Lock</span>
+                      </Button>
 
-                        <div className="grid grid-cols-2 gap-2 text-[11px]">
-                          <div className="wp-panel p-2.5">
-                            <div className="text-[var(--text-muted)]">Counterparty</div>
-                            <div className="font-medium text-[var(--text-primary)] truncate mt-0.5">
-                              {tx.rawCounterparty || '—'}
-                            </div>
-                            {tx.counterpartyAccount && (
-                              <div className="font-mono-num text-[10px] text-[var(--text-muted)] truncate mt-0.5">
-                                {tx.counterpartyAccount}
-                              </div>
-                            )}
-                          </div>
+                      <Button
+                        size="sm"
+                        variant="secondary"
+                        disabled={applyingBulk}
+                        onClick={() => void handleBulkIgnoreSelected()}
+                      >
+                        <ArrowLeftRight className="w-3.5 h-3.5" />
+                        <span>Ignore / Transfer</span>
+                      </Button>
 
-                          <div className="wp-panel p-2.5 tabular-nums">
-                            <div className="text-[var(--text-muted)]">Booking / Value Date</div>
-                            <div className="font-mono-num text-[var(--text-primary)] mt-0.5">
-                              {tx.bookingDate}
-                              {tx.valueDate && tx.valueDate !== tx.bookingDate
-                                ? ` (${tx.valueDate})`
-                                : ''}
-                            </div>
-                            {tx.balanceAfter !== null && (
-                              <div className="text-[10px] text-[var(--text-muted)] mt-0.5">
-                                Balance after:{' '}
-                                <MoneyValue amount={tx.balanceAfter} currency="PLN" />
-                              </div>
-                            )}
-                          </div>
-                        </div>
-                      </div>
-
-                      {/* Inline Merchant Rename + Note + Recurring + Rule Action */}
-                      <div className="grid grid-cols-1 md:grid-cols-3 gap-2.5 items-end">
-                        <div>
-                          <label className="block text-[11px] text-[var(--text-muted)] mb-1">
-                            Clean Merchant Label
-                          </label>
-                          <div className="flex gap-1.5">
-                            <input
-                              type="text"
-                              value={merchantDrafts[tx.id] ?? tx.merchantName}
-                              onChange={(e) =>
-                                setMerchantDrafts((p) => ({ ...p, [tx.id]: e.target.value }))
-                              }
-                              className="wp-input h-8 px-2.5 text-xs w-full"
-                            />
-                            <Button
-                              size="sm"
-                              variant="secondary"
-                              onClick={() => {
-                                const clean = (merchantDrafts[tx.id] ?? tx.merchantName).trim();
-                                if (clean) {
-                                  void handlePatchTransaction(tx, { merchantName: clean }, true);
-                                }
-                              }}
-                            >
-                              Rename
-                            </Button>
-                          </div>
-                        </div>
-
-                        <div>
-                          <label className="block text-[11px] text-[var(--text-muted)] mb-1">
-                            Personal Note
-                          </label>
-                          <div className="flex gap-1.5">
-                            <input
-                              type="text"
-                              value={noteDrafts[tx.id] ?? tx.userNote ?? ''}
-                              onChange={(e) =>
-                                setNoteDrafts((p) => ({ ...p, [tx.id]: e.target.value }))
-                              }
-                              placeholder="Add split context or memo..."
-                              className="wp-input h-8 px-2.5 text-xs w-full"
-                            />
-                            <Button
-                              size="sm"
-                              variant="secondary"
-                              onClick={() =>
-                                void handlePatchTransaction(tx, {
-                                  userNote: (noteDrafts[tx.id] ?? '').trim() || null,
-                                })
-                              }
-                            >
-                              Save Note
-                            </Button>
-                          </div>
-                        </div>
-
-                        <div className="flex flex-wrap items-center justify-between md:justify-end gap-3 pb-0.5">
-                          <Switch
-                            checked={tx.isRecurring}
-                            onCheckedChange={(next) =>
-                              void handlePatchTransaction(tx, { isRecurring: next })
-                            }
-                            label="Recurring"
-                          />
-
-                          <Button
-                            size="sm"
-                            variant="secondary"
-                            onClick={() =>
-                              setRulePrompt({
-                                merchantPattern: tx.merchantName,
-                                category: tx.category,
-                                direction: tx.direction,
-                                isExcluded: tx.isExcluded,
-                              })
-                            }
-                          >
-                            <Sparkles className="w-3.5 h-3.5 text-[var(--accent-primary)]" />
-                            <span>Always apply to &ldquo;{tx.merchantName}&rdquo;</span>
-                          </Button>
-                        </div>
-                      </div>
+                      <Button
+                        size="sm"
+                        variant="ghost"
+                        disabled={applyingBulk}
+                        onClick={() => setSelectedIds(new Set())}
+                      >
+                        Clear
+                      </Button>
                     </div>
                   )}
                 </div>
-              );
-            })}
-          </div>
+
+                {/* Transactions List Rows */}
+                <div className="divide-y divide-[var(--border-subtle)]">
+                  {filteredTransactions.map((tx) => {
+                    const isExpanded = expandedTxId === tx.id;
+                    const isSelected = selectedIds.has(tx.id);
+                    const isDebit = tx.creditDebitIndicator === 'DBIT';
+                    const isTransferOrExcluded =
+                      tx.isExcluded || tx.direction === 'transfer';
+                    const activeMode: 'expense' | 'income' | 'offset' | 'transfer' =
+                      isTransferOrExcluded ? 'transfer' : tx.direction;
+                    const needsReview = isTransactionNeedsReview(tx);
+                    const canQuickConfirm =
+                      !tx.isManualOverride &&
+                      (isTransferOrExcluded || tx.category !== 'Other');
+
+                    return (
+                      <div
+                        key={tx.id}
+                        className={cn(
+                          'transition-colors',
+                          isTransferOrExcluded && 'opacity-65',
+                          isSelected && 'bg-[var(--accent-primary-soft)]/30',
+                          isExpanded && 'bg-[var(--bg-elevated)]/30'
+                        )}
+                      >
+                        {/* Primary Row */}
+                        <div className="px-4 py-3 flex flex-col lg:flex-row lg:items-center justify-between gap-3 text-xs">
+                          {/* Left: Checkbox + Expand Trigger + Merchant + Meta Badges */}
+                          <div className="flex items-start gap-2.5 min-w-0 flex-1">
+                            <input
+                              type="checkbox"
+                              aria-label={`Select ${tx.merchantName}`}
+                              checked={isSelected}
+                              onChange={() => toggleSelectTx(tx.id)}
+                              className="mt-1.5 rounded border-[var(--border-strong)] accent-[var(--accent-primary)] cursor-pointer shrink-0"
+                            />
+
+                            <button
+                              type="button"
+                              onClick={() => {
+                                if (isExpanded) {
+                                  setExpandedTxId(null);
+                                } else {
+                                  setExpandedTxId(tx.id);
+                                  setNoteDrafts((p) => ({
+                                    ...p,
+                                    [tx.id]: tx.userNote ?? '',
+                                  }));
+                                  setMerchantDrafts((p) => ({
+                                    ...p,
+                                    [tx.id]: tx.merchantName,
+                                  }));
+                                }
+                              }}
+                              aria-label="Toggle transaction details"
+                              className="mt-0.5 p-1 rounded text-[var(--text-muted)] hover:text-[var(--text-primary)] hover:bg-[var(--bg-elevated)] cursor-pointer shrink-0"
+                            >
+                              {isExpanded ? (
+                                <ChevronDown className="w-3.5 h-3.5" />
+                              ) : (
+                                <ChevronRight className="w-3.5 h-3.5" />
+                              )}
+                            </button>
+
+                            <div className="min-w-0 flex-1">
+                              <div className="flex flex-wrap items-center gap-2">
+                                <span
+                                  className="w-2 h-2 rounded-full shrink-0"
+                                  style={{
+                                    backgroundColor:
+                                      CATEGORY_COLORS[tx.category] ?? '#94a3b8',
+                                  }}
+                                />
+                                <button
+                                  type="button"
+                                  onClick={() =>
+                                    setExpandedTxId((curr) =>
+                                      curr === tx.id ? null : tx.id
+                                    )
+                                  }
+                                  className="font-semibold text-[var(--text-primary)] hover:underline text-left truncate max-w-[260px] cursor-pointer"
+                                >
+                                  {tx.merchantName}
+                                </button>
+
+                                {tx.direction === 'offset' && !tx.isExcluded && (
+                                  <Badge tone="fx">
+                                    <CornerDownLeft className="w-2.5 h-2.5" />
+                                    Refund / Split
+                                  </Badge>
+                                )}
+                                {isTransferOrExcluded && (
+                                  <Badge tone="neutral">
+                                    <ArrowLeftRight className="w-2.5 h-2.5" />
+                                    Ignored
+                                  </Badge>
+                                )}
+                                {tx.isRecurring && (
+                                  <Badge tone="sky">
+                                    <Repeat className="w-2.5 h-2.5" />
+                                    Recurring
+                                  </Badge>
+                                )}
+
+                                {tx.isManualOverride ? (
+                                  <span
+                                    className="inline-flex items-center gap-0.5 text-[10px] text-[var(--positive)] font-medium"
+                                    title="Verified & locked by you — protected from AI overwrites"
+                                  >
+                                    <Check className="w-3 h-3" />
+                                    Verified
+                                  </span>
+                                ) : needsReview ? (
+                                  <Badge tone="amber">Needs Review</Badge>
+                                ) : (
+                                  <span
+                                    className="text-[10px] text-[var(--text-muted)]"
+                                    title="Auto-categorized by AI or rule — click ✓ to verify"
+                                  >
+                                    Auto
+                                  </span>
+                                )}
+                              </div>
+
+                              <div className="flex flex-wrap items-center gap-2 text-[11px] text-[var(--text-muted)] mt-0.5">
+                                <span className="font-mono-num">
+                                  {formatDisplayDate(tx.bookingDate)}
+                                </span>
+                                {tx.userNote ? (
+                                  <span className="text-[var(--text-secondary)] truncate max-w-[300px]">
+                                    · {tx.userNote}
+                                  </span>
+                                ) : tx.rawRemittance ? (
+                                  <span className="truncate max-w-[320px]">
+                                    · {tx.rawRemittance}
+                                  </span>
+                                ) : null}
+                              </div>
+                            </div>
+                          </div>
+
+                          {/* Right: Context-Aware Controls (Money Out DBIT vs Money In CRDT) + Amount */}
+                          <div className="flex flex-wrap items-center justify-between lg:justify-end gap-2 pl-10 lg:pl-0">
+                            {/* 1-Click Confirm Current Auto-Category Button */}
+                            {canQuickConfirm && (
+                              <button
+                                type="button"
+                                onClick={() =>
+                                  void handlePatchTransaction(tx, {}, false)
+                                }
+                                title="Looks right — mark Verified & lock against AI changes"
+                                className="h-7 px-2 rounded-md border border-[var(--border-subtle)] bg-[var(--bg-elevated)]/70 hover:bg-[var(--positive-soft)] hover:text-[var(--positive)] hover:border-[var(--positive)] text-[var(--text-secondary)] inline-flex items-center gap-1 text-[11px] font-medium transition-colors cursor-pointer"
+                              >
+                                <Check className="w-3 h-3" />
+                                <span className="hidden sm:inline">Confirm</span>
+                              </button>
+                            )}
+
+                            {isDebit ? (
+                              <>
+                                {/* Money Out (-): Only Spending Category + Expense | Ignore */}
+                                {!isTransferOrExcluded && (
+                                  <select
+                                    aria-label="Expense category"
+                                    value={
+                                      SPENDING_CATEGORIES.includes(tx.category)
+                                        ? tx.category
+                                        : 'Other'
+                                    }
+                                    onChange={(e) => {
+                                      const nextCat = e.target
+                                        .value as ExpenseCategory;
+                                      void handlePatchTransaction(
+                                        tx,
+                                        {
+                                          category: nextCat,
+                                          direction: 'expense',
+                                          isExcluded: false,
+                                        },
+                                        true
+                                      );
+                                    }}
+                                    className="wp-input h-8 px-2 text-xs max-w-[175px]"
+                                  >
+                                    {SPENDING_CATEGORIES.map((cat) => (
+                                      <option key={cat} value={cat}>
+                                        {cat}
+                                      </option>
+                                    ))}
+                                  </select>
+                                )}
+
+                                <div className="inline-flex items-center p-0.5 rounded-lg bg-[var(--bg-elevated)] border border-[var(--border-subtle)] text-[11px]">
+                                  <button
+                                    type="button"
+                                    onClick={() => {
+                                      const preset = deriveModePresetChanges(
+                                        'expense',
+                                        tx.category
+                                      );
+                                      void handlePatchTransaction(tx, preset, true);
+                                    }}
+                                    className={cn(
+                                      'px-2.5 py-0.5 rounded-md font-medium transition-colors cursor-pointer',
+                                      !isTransferOrExcluded
+                                        ? 'bg-[var(--bg-surface)] text-[var(--text-primary)] shadow-xs'
+                                        : 'text-[var(--text-muted)] hover:text-[var(--text-primary)]'
+                                    )}
+                                  >
+                                    Expense
+                                  </button>
+                                  <button
+                                    type="button"
+                                    onClick={() => {
+                                      const preset = deriveModePresetChanges(
+                                        'transfer',
+                                        tx.category
+                                      );
+                                      void handlePatchTransaction(tx, preset, true);
+                                    }}
+                                    title="Own transfer, savings move, or lending money — excluded from spending"
+                                    className={cn(
+                                      'px-2.5 py-0.5 rounded-md font-medium transition-colors cursor-pointer',
+                                      isTransferOrExcluded
+                                        ? 'bg-[var(--bg-surface)] text-[var(--text-primary)] shadow-xs'
+                                        : 'text-[var(--text-muted)] hover:text-[var(--text-primary)]'
+                                    )}
+                                  >
+                                    Ignore
+                                  </button>
+                                </div>
+                              </>
+                            ) : (
+                              <>
+                                {/* Money In (+): Income | Refund / Split | Ignore + Contextual Category */}
+                                {activeMode === 'offset' && (
+                                  <select
+                                    aria-label="Category reduced by refund or bill split"
+                                    title="Which spending category does this refund or friend bill-split subtract from?"
+                                    value={
+                                      SPENDING_CATEGORIES.includes(tx.category)
+                                        ? tx.category
+                                        : 'Dining & Coffee'
+                                    }
+                                    onChange={(e) => {
+                                      const nextCat = e.target
+                                        .value as ExpenseCategory;
+                                      void handlePatchTransaction(
+                                        tx,
+                                        {
+                                          category: nextCat,
+                                          direction: 'offset',
+                                          isExcluded: false,
+                                        },
+                                        true
+                                      );
+                                    }}
+                                    className="wp-input h-8 px-2 text-xs max-w-[175px]"
+                                  >
+                                    {SPENDING_CATEGORIES.filter(
+                                      (c) => c !== 'Other'
+                                    ).map((cat) => (
+                                      <option key={cat} value={cat}>
+                                        Subtracts: {cat}
+                                      </option>
+                                    ))}
+                                    <option value="Other">Subtracts: Other</option>
+                                  </select>
+                                )}
+
+                                {activeMode === 'income' && (
+                                  <select
+                                    aria-label="Income category"
+                                    value={
+                                      tx.category === 'Salary & Income' ||
+                                      tx.category === 'Other'
+                                        ? tx.category
+                                        : 'Salary & Income'
+                                    }
+                                    onChange={(e) => {
+                                      const nextCat = e.target
+                                        .value as ExpenseCategory;
+                                      void handlePatchTransaction(
+                                        tx,
+                                        {
+                                          category: nextCat,
+                                          direction: 'income',
+                                          isExcluded: false,
+                                        },
+                                        true
+                                      );
+                                    }}
+                                    className="wp-input h-8 px-2 text-xs max-w-[155px]"
+                                  >
+                                    <option value="Salary & Income">
+                                      Salary &amp; Income
+                                    </option>
+                                    <option value="Other">Other (Needs Review)</option>
+                                  </select>
+                                )}
+
+                                <div className="inline-flex items-center p-0.5 rounded-lg bg-[var(--bg-elevated)] border border-[var(--border-subtle)] text-[11px]">
+                                  <button
+                                    type="button"
+                                    onClick={() => {
+                                      const preset = deriveModePresetChanges(
+                                        'income',
+                                        tx.category
+                                      );
+                                      void handlePatchTransaction(tx, preset, true);
+                                    }}
+                                    title="Salary, B2B payout, interest, or real earnings"
+                                    className={cn(
+                                      'px-2 py-0.5 rounded-md font-medium transition-colors cursor-pointer',
+                                      activeMode === 'income'
+                                        ? 'bg-[var(--bg-surface)] text-[var(--positive)] shadow-xs'
+                                        : 'text-[var(--text-muted)] hover:text-[var(--text-primary)]'
+                                    )}
+                                  >
+                                    Income
+                                  </button>
+                                  <button
+                                    type="button"
+                                    onClick={() => {
+                                      const preset = deriveModePresetChanges(
+                                        'offset',
+                                        tx.category
+                                      );
+                                      void handlePatchTransaction(tx, preset, true);
+                                    }}
+                                    title="Store refund or friend splitting a bill — subtracts from category spending instead of inflating Income"
+                                    className={cn(
+                                      'px-2 py-0.5 rounded-md font-medium transition-colors cursor-pointer',
+                                      activeMode === 'offset'
+                                        ? 'bg-[var(--bg-surface)] text-[var(--fx-accent)] shadow-xs'
+                                        : 'text-[var(--text-muted)] hover:text-[var(--text-primary)]'
+                                    )}
+                                  >
+                                    Refund / Split
+                                  </button>
+                                  <button
+                                    type="button"
+                                    onClick={() => {
+                                      const preset = deriveModePresetChanges(
+                                        'transfer',
+                                        tx.category
+                                      );
+                                      void handlePatchTransaction(tx, preset, true);
+                                    }}
+                                    title="Own account transfer or friend paying back a Debts IOU — ignored in cashflow"
+                                    className={cn(
+                                      'px-2 py-0.5 rounded-md font-medium transition-colors cursor-pointer',
+                                      activeMode === 'transfer'
+                                        ? 'bg-[var(--bg-surface)] text-[var(--text-primary)] shadow-xs'
+                                        : 'text-[var(--text-muted)] hover:text-[var(--text-primary)]'
+                                    )}
+                                  >
+                                    Ignore
+                                  </button>
+                                </div>
+                              </>
+                            )}
+
+                            {/* Signed Display Amount */}
+                            <div
+                              className={cn(
+                                'w-28 text-right font-mono-num font-semibold text-sm shrink-0',
+                                isTransferOrExcluded
+                                  ? 'text-[var(--text-muted)] line-through'
+                                  : tx.direction === 'income'
+                                    ? 'text-[var(--positive)]'
+                                    : tx.direction === 'offset'
+                                      ? 'text-[var(--fx-accent)]'
+                                      : 'text-[var(--text-primary)]'
+                              )}
+                            >
+                              <MoneyValue
+                                amount={toDisplayAmount(tx.signedAmount)}
+                                currency={displayCurrency}
+                                signed
+                              />
+                            </div>
+                          </div>
+                        </div>
+
+                        {/* Expanded Raw PKO Details + Inline Note + Rule Trigger */}
+                        {isExpanded && (
+                          <div className="px-5 pb-4 pt-2 border-t border-[var(--border-subtle)]/60 bg-[var(--bg-elevated)]/40 space-y-3 text-xs">
+                            <div className="grid grid-cols-1 md:grid-cols-2 gap-3">
+                              <div className="space-y-1">
+                                <div className="text-[11px] font-medium text-[var(--text-muted)]">
+                                  Raw PKO Remittance
+                                </div>
+                                <div className="wp-panel p-2.5 font-mono-num text-[11px] text-[var(--text-secondary)] break-words">
+                                  {tx.rawRemittance || '—'}
+                                </div>
+                              </div>
+
+                              <div className="grid grid-cols-2 gap-2 text-[11px]">
+                                <div className="wp-panel p-2.5">
+                                  <div className="text-[var(--text-muted)]">
+                                    Counterparty
+                                  </div>
+                                  <div className="font-medium text-[var(--text-primary)] truncate mt-0.5">
+                                    {tx.rawCounterparty || '—'}
+                                  </div>
+                                  {tx.counterpartyAccount && (
+                                    <div className="font-mono-num text-[10px] text-[var(--text-muted)] truncate mt-0.5">
+                                      {tx.counterpartyAccount}
+                                    </div>
+                                  )}
+                                </div>
+
+                                <div className="wp-panel p-2.5 tabular-nums">
+                                  <div className="text-[var(--text-muted)]">
+                                    Booking / Value Date
+                                  </div>
+                                  <div className="font-mono-num text-[var(--text-primary)] mt-0.5">
+                                    {tx.bookingDate}
+                                    {tx.valueDate && tx.valueDate !== tx.bookingDate
+                                      ? ` (${tx.valueDate})`
+                                      : ''}
+                                  </div>
+                                  {tx.balanceAfter !== null && (
+                                    <div className="text-[10px] text-[var(--text-muted)] mt-0.5">
+                                      Balance after:{' '}
+                                      <MoneyValue
+                                        amount={tx.balanceAfter}
+                                        currency="PLN"
+                                      />
+                                    </div>
+                                  )}
+                                </div>
+                              </div>
+                            </div>
+
+                            {/* Inline Merchant Rename + Note + Recurring + Rule Action */}
+                            <div className="grid grid-cols-1 md:grid-cols-3 gap-2.5 items-end">
+                              <div>
+                                <label className="block text-[11px] text-[var(--text-muted)] mb-1">
+                                  Clean Merchant Label
+                                </label>
+                                <div className="flex gap-1.5">
+                                  <input
+                                    type="text"
+                                    value={merchantDrafts[tx.id] ?? tx.merchantName}
+                                    onChange={(e) =>
+                                      setMerchantDrafts((p) => ({
+                                        ...p,
+                                        [tx.id]: e.target.value,
+                                      }))
+                                    }
+                                    className="wp-input h-8 px-2.5 text-xs w-full"
+                                  />
+                                  <Button
+                                    size="sm"
+                                    variant="secondary"
+                                    onClick={() => {
+                                      const clean = (
+                                        merchantDrafts[tx.id] ?? tx.merchantName
+                                      ).trim();
+                                      if (clean) {
+                                        void handlePatchTransaction(
+                                          tx,
+                                          { merchantName: clean },
+                                          true
+                                        );
+                                      }
+                                    }}
+                                  >
+                                    Rename
+                                  </Button>
+                                </div>
+                              </div>
+
+                              <div>
+                                <label className="block text-[11px] text-[var(--text-muted)] mb-1">
+                                  Personal Note
+                                </label>
+                                <div className="flex gap-1.5">
+                                  <input
+                                    type="text"
+                                    value={noteDrafts[tx.id] ?? tx.userNote ?? ''}
+                                    onChange={(e) =>
+                                      setNoteDrafts((p) => ({
+                                        ...p,
+                                        [tx.id]: e.target.value,
+                                      }))
+                                    }
+                                    placeholder="Add split context or memo..."
+                                    className="wp-input h-8 px-2.5 text-xs w-full"
+                                  />
+                                  <Button
+                                    size="sm"
+                                    variant="secondary"
+                                    onClick={() =>
+                                      void handlePatchTransaction(tx, {
+                                        userNote:
+                                          (noteDrafts[tx.id] ?? '').trim() || null,
+                                      })
+                                    }
+                                  >
+                                    Save Note
+                                  </Button>
+                                </div>
+                              </div>
+
+                              <div className="flex flex-wrap items-center justify-between md:justify-end gap-3 pb-0.5">
+                                <Switch
+                                  checked={tx.isRecurring}
+                                  onCheckedChange={(next) =>
+                                    void handlePatchTransaction(tx, {
+                                      isRecurring: next,
+                                    })
+                                  }
+                                  label="Recurring"
+                                />
+
+                                {!isPaymentGatewayName(tx.merchantName) && (
+                                  <Button
+                                    size="sm"
+                                    variant="secondary"
+                                    onClick={() =>
+                                      setRulePrompt({
+                                        merchantPattern: tx.merchantName,
+                                        category: tx.category,
+                                        direction: tx.direction,
+                                        isExcluded: tx.isExcluded,
+                                      })
+                                    }
+                                  >
+                                    <Sparkles className="w-3.5 h-3.5 text-[var(--accent-primary)]" />
+                                    <span>
+                                      Always apply to &ldquo;{tx.merchantName}&rdquo;
+                                    </span>
+                                  </Button>
+                                )}
+                              </div>
+                            </div>
+                          </div>
+                        )}
+                      </div>
+                    );
+                  })}
+                </div>
+              </div>
+            )}
+          </Card>
         )}
-      </Card>
+      </div>
+
+      {/* Re-Analyze Unverified Transactions Modal */}
+      <Modal
+        open={reanalyzeModalOpen}
+        onClose={() => !reanalyzing && setReanalyzeModalOpen(false)}
+        title="Re-Analyze Unverified Transactions with AI"
+        subtitle="Upgraded Polish merchant cleaner + your saved rules + deduplicated Gemini 2.5 Flash."
+        maxWidthClass="max-w-lg"
+      >
+        <div className="space-y-4 text-xs">
+          <div className="space-y-2.5">
+            <button
+              type="button"
+              onClick={() => setReanalyzeScope('all_unverified')}
+              className={cn(
+                'w-full p-3.5 rounded-xl border text-left space-y-1 transition-all cursor-pointer',
+                reanalyzeScope === 'all_unverified'
+                  ? 'bg-[var(--accent-primary-soft)] border-[var(--accent-primary)]'
+                  : 'bg-[var(--bg-elevated)]/50 border-[var(--border-subtle)] hover:bg-[var(--bg-elevated)]'
+              )}
+            >
+              <div className="flex items-center justify-between gap-2">
+                <span className="font-semibold text-[var(--text-primary)]">
+                  Re-analyze ALL Unverified transactions (Recommended)
+                </span>
+                <Badge tone="sky">{ledgerGlobalAuditCounts.unverified} rows</Badge>
+              </div>
+              <p className="text-[11px] text-[var(--text-secondary)] leading-relaxed">
+                Re-evaluates every row you haven&apos;t manually edited or confirmed — fixing{' '}
+                <strong>both &ldquo;Other&rdquo; items AND wrong previous Gemini guesses</strong>{' '}
+                (such as Przelewy24/PayU purchases or misclassified BLIK transfers).
+              </p>
+            </button>
+
+            <button
+              type="button"
+              onClick={() => setReanalyzeScope('only_other')}
+              className={cn(
+                'w-full p-3.5 rounded-xl border text-left space-y-1 transition-all cursor-pointer',
+                reanalyzeScope === 'only_other'
+                  ? 'bg-[var(--accent-primary-soft)] border-[var(--accent-primary)]'
+                  : 'bg-[var(--bg-elevated)]/50 border-[var(--border-subtle)] hover:bg-[var(--bg-elevated)]'
+              )}
+            >
+              <div className="flex items-center justify-between gap-2">
+                <span className="font-semibold text-[var(--text-primary)]">
+                  Only &ldquo;Other&rdquo; unverified transactions
+                </span>
+                <Badge tone="neutral">{ledgerGlobalAuditCounts.onlyOther} rows</Badge>
+              </div>
+              <p className="text-[11px] text-[var(--text-secondary)] leading-relaxed">
+                Only re-runs Rules + Gemini on unverified transactions currently sitting in
+                &ldquo;Other&rdquo;, keeping existing AI categories untouched.
+              </p>
+            </button>
+          </div>
+
+          <div className="wp-panel p-3 flex items-center justify-between text-[11px] text-[var(--text-secondary)] tabular-nums">
+            <span className="inline-flex items-center gap-1.5">
+              <Check className="w-3.5 h-3.5 text-[var(--positive)]" />
+              Protected (Verified by you):{' '}
+              <strong className="text-[var(--text-primary)]">
+                {ledgerGlobalAuditCounts.verified} rows
+              </strong>
+            </span>
+            <span>
+              Will evaluate:{' '}
+              <strong className="text-[var(--text-primary)]">
+                {reanalyzeScope === 'all_unverified'
+                  ? ledgerGlobalAuditCounts.unverified
+                  : ledgerGlobalAuditCounts.onlyOther}{' '}
+                rows
+              </strong>
+            </span>
+          </div>
+
+          <div className="flex items-center justify-end gap-2 pt-1">
+            <Button
+              variant="secondary"
+              disabled={reanalyzing}
+              onClick={() => setReanalyzeModalOpen(false)}
+            >
+              Cancel
+            </Button>
+            <Button
+              id="confirm-reanalyze-ai-btn"
+              variant="primary"
+              disabled={
+                reanalyzing ||
+                (reanalyzeScope === 'all_unverified'
+                  ? ledgerGlobalAuditCounts.unverified === 0
+                  : ledgerGlobalAuditCounts.onlyOther === 0)
+              }
+              onClick={() => void handleRunReanalyze()}
+            >
+              <Sparkles className={cn('w-3.5 h-3.5', reanalyzing && 'animate-spin')} />
+              <span>
+                {reanalyzing ? 'Re-analyzing with AI...' : 'Run AI Re-Analysis'}
+              </span>
+            </Button>
+          </div>
+        </div>
+      </Modal>
 
       {/* Rules Manager Modal */}
       <Modal
         open={rulesModalOpen}
         onClose={() => setRulesModalOpen(false)}
         title="Merchant Categorization Rules"
-        subtitle="Substring rules take top priority over Gemini AI and retroactively update non-overridden rows."
+        subtitle="Substring rules take top priority over Gemini AI and retroactively update unverified rows."
         maxWidthClass="max-w-2xl"
       >
         <div className="space-y-5">
@@ -1452,10 +2304,9 @@ export function ExpensesPage() {
                   }
                   className="wp-input w-full h-8.5 px-2 text-xs"
                 >
-                  <option value="">Auto (from DBIT/CRDT)</option>
-                  {EXPENSE_DIRECTIONS.map((d) => (
-                    <option key={d} value={d}>
-                      {d}
+                  {RULE_DIRECTION_OPTIONS.map((opt) => (
+                    <option key={opt.value} value={opt.value}>
+                      {opt.label}
                     </option>
                   ))}
                 </select>
@@ -1465,7 +2316,7 @@ export function ExpensesPage() {
                 <Switch
                   checked={newRuleExcluded}
                   onCheckedChange={setNewRuleExcluded}
-                  label="Exclude"
+                  label="Ignore"
                 />
                 <Button type="submit" size="sm" variant="primary" disabled={savingRule}>
                   <Plus className="w-3.5 h-3.5" />
@@ -1483,7 +2334,7 @@ export function ExpensesPage() {
 
             {rules.length === 0 ? (
               <div className="py-6 text-center text-xs text-[var(--text-muted)]">
-                No custom rules saved yet. Edit any transaction in the ledger to create a 1-click rule.
+                No custom rules saved yet. Categorize any group in &ldquo;Group by Merchant&rdquo; or edit a transaction to save a 1-click rule.
               </div>
             ) : (
               <div className="divide-y divide-[var(--border-subtle)] border border-[var(--border-subtle)] rounded-xl overflow-hidden max-h-72 overflow-y-auto">
@@ -1499,8 +2350,14 @@ export function ExpensesPage() {
                         </code>
                         <span>→</span>
                         <span className="font-semibold">{r.category}</span>
-                        {r.direction && <Badge tone="fx">{r.direction}</Badge>}
-                        {r.isExcluded && <Badge tone="neutral">Excluded</Badge>}
+                        {r.direction && (
+                          <Badge tone="fx">
+                            {formatPlainModeLabel(r.direction, Boolean(r.isExcluded))}
+                          </Badge>
+                        )}
+                        {!r.direction && r.isExcluded && (
+                          <Badge tone="neutral">Ignored</Badge>
+                        )}
                       </div>
                       {r.cleanMerchantName && (
                         <div className="text-[11px] text-[var(--text-muted)] mt-0.5">

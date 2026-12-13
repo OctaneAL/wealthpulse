@@ -1,6 +1,8 @@
 import type {
   Account,
   BootstrapPayload,
+  BulkUpdatePkoTransactionsInput,
+  BulkUpdatePkoTransactionsResponse,
   CreateAccountInput,
   CreateDebtInput,
   CreateMilestoneInput,
@@ -14,6 +16,7 @@ import type {
   PkoSyncRunResult,
   PkoSyncStatusResponse,
   PkoTransaction,
+  ReanalyzePkoTransactionsResponse,
   Snapshot,
   UpdateAccountInput,
   UpdateDebtInput,
@@ -197,6 +200,16 @@ export const api = {
     request<PkoTransaction>(`/api/pko/transactions/${encodeURIComponent(id)}`, {
       method: 'PATCH',
       body: JSON.stringify(patch),
+    }),
+  bulkUpdatePkoTransactions: (input: BulkUpdatePkoTransactionsInput) =>
+    request<BulkUpdatePkoTransactionsResponse>('/api/pko/transactions/bulk-update', {
+      method: 'POST',
+      body: JSON.stringify(input),
+    }),
+  reanalyzePkoTransactions: (scope: 'all_unverified' | 'only_other' = 'all_unverified') =>
+    request<ReanalyzePkoTransactionsResponse>('/api/pko/reanalyze', {
+      method: 'POST',
+      body: JSON.stringify({ scope }),
     }),
   getPkoRules: () => request<PkoCategoryRule[]>('/api/pko/rules'),
   createPkoRule: (input: CreatePkoCategoryRuleInput) =>

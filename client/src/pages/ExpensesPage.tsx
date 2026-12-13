@@ -7,6 +7,7 @@ import {
   Check,
   CheckCheck,
   ChevronDown,
+  ChevronLeft,
   ChevronRight,
   CornerDownLeft,
   History,
@@ -25,11 +26,16 @@ import {
   X,
 } from 'lucide-react';
 import {
+  Bar,
+  BarChart,
+  CartesianGrid,
   Cell,
   Pie,
   PieChart,
   ResponsiveContainer,
   Tooltip,
+  XAxis,
+  YAxis,
 } from 'recharts';
 import { formatDisplayDate, getTodayInTimeZone } from '@shared/dates';
 import { convertCurrency, formatMoney } from '@shared/fx';
@@ -37,13 +43,16 @@ import {
   CATEGORY_COLORS,
   computeCategoryBreakdown,
   computeExpenseCashflowKpis,
-  computeExpensePeriodWindow,
+  computeExpenseTimelineBuckets,
+  computeExpenseTimelineWindow,
   deriveModePresetChanges,
+  extractAvailableExpensePeriods,
   filterTransactionsByDateRange,
   groupTransactionsByMerchant,
   isPaymentGatewayName,
   isTransactionNeedsReview,
-  type ExpensePeriodPreset,
+  type ExpenseTimelineGranularity,
+  type ExpenseTimelineMode,
   type MerchantTriageGroup,
 } from '@shared/pko';
 import {
@@ -84,11 +93,10 @@ type LedgerModeFilter =
   | 'offset'
   | 'excluded';
 
-const PERIOD_PRESETS: Array<{ key: ExpensePeriodPreset; label: string }> = [
-  { key: 'this_month', label: 'This Month' },
-  { key: 'last_month', label: 'Last Month' },
-  { key: '30d', label: '30D' },
-  { key: '90d', label: '90D' },
+const TIMELINE_MODES: Array<{ key: ExpenseTimelineMode; label: string }> = [
+  { key: 'month', label: 'Month' },
+  { key: 'quarter', label: 'Quarter' },
+  { key: 'year', label: 'Year' },
   { key: 'ytd', label: 'YTD' },
   { key: 'all', label: 'All' },
   { key: 'custom', label: 'Custom' },
@@ -127,9 +135,14 @@ export function ExpensesPage() {
   const [syncingDays, setSyncingDays] = useState<number | null>(null);
   const [startingAuth, setStartingAuth] = useState(false);
 
-  // Period & Currency controls
+  // Timeline (Month / Quarter / Year / YTD / All / Custom) & Currency controls
   const todayWarsaw = useMemo(() => getTodayInTimeZone('Europe/Warsaw'), []);
-  const [periodPreset, setPeriodPreset] = useState<ExpensePeriodPreset>('this_month');
+  const [timelineMode, setTimelineMode] = useState<ExpenseTimelineMode>('month');
+  const [selectedMonthKey, setSelectedMonthKey] = useState<string | null>(null);
+  const [selectedQuarterKey, setSelectedQuarterKey] = useState<string | null>(null);
+  const [selectedYearKey, setSelectedYearKey] = useState<string | null>(null);
+  const [chartGranularity, setChartGranularity] =
+    useState<ExpenseTimelineGranularity>('month');
   const [customFrom, setCustomFrom] = useState<string | null>(null);
   const [customTo, setCustomTo] = useState<string | null>(todayWarsaw);
   const [displayInBase, setDisplayInBase] = useState(false);
@@ -251,18 +264,53 @@ export function ExpensesPage() {
     return { verified, unverified, onlyOther };
   }, [transactions]);
 
+  // Available non-empty months, quarters, and years from actual synced data
+  const availablePeriods = useMemo(
+    () => extractAvailableExpensePeriods(transactions),
+    [transactions]
+  );
+
+  const selectedTimelineKey =
+    timelineMode === 'month'
+      ? selectedMonthKey
+      : timelineMode === 'quarter'
+        ? selectedQuarterKey
+        : timelineMode === 'year'
+          ? selectedYearKey
+          : null;
+
   // Period window & transactions in window
   const periodWindow = useMemo(
     () =>
-      computeExpensePeriodWindow(
-        periodPreset,
+      computeExpenseTimelineWindow(
+        timelineMode,
+        selectedTimelineKey,
         todayWarsaw,
         transactions,
         customFrom,
         customTo
       ),
-    [customFrom, customTo, periodPreset, todayWarsaw, transactions]
+    [customFrom, customTo, selectedTimelineKey, timelineMode, todayWarsaw, transactions]
   );
+
+  const handleSelectTimelineMode = (nextMode: ExpenseTimelineMode) => {
+    setTimelineMode(nextMode);
+    if (nextMode === 'month' || nextMode === 'quarter' || nextMode === 'year') {
+      setChartGranularity(nextMode);
+    }
+  };
+
+  const timelineChartData = useMemo(() => {
+    const rawBuckets = computeExpenseTimelineBuckets(transactions, chartGranularity);
+    return rawBuckets.map((b) => ({
+      ...b,
+      spendingDisplay: Number(Math.max(0, toDisplayAmount(b.realNetSpending)).toFixed(2)),
+      realNetSpendingDisplay: Number(toDisplayAmount(b.realNetSpending).toFixed(2)),
+      incomeDisplay: Number(toDisplayAmount(b.realIncome).toFixed(2)),
+      netCashflowDisplay: Number(toDisplayAmount(b.netCashflow).toFixed(2)),
+      offsetDisplay: Number(toDisplayAmount(b.offsetTotal).toFixed(2)),
+    }));
+  }, [chartGranularity, toDisplayAmount, transactions]);
 
   const periodTransactions = useMemo(
     () =>
@@ -934,81 +982,318 @@ export function ExpensesPage() {
         )}
       </Card>
 
-      {/* 2. Period & Currency Bar */}
-      <div className="flex flex-wrap items-center justify-between gap-3">
-        <div className="flex flex-wrap items-center gap-2">
-          <div className="flex flex-wrap items-center gap-1 p-0.5 rounded-lg bg-[var(--bg-surface)] border border-[var(--border-subtle)]">
-            {PERIOD_PRESETS.map((p) => (
-              <button
-                key={p.key}
-                type="button"
-                onClick={() => setPeriodPreset(p.key)}
-                className={cn(
-                  'px-2.5 py-1 text-xs font-semibold rounded-md transition-colors cursor-pointer',
-                  periodPreset === p.key
-                    ? 'bg-[var(--bg-elevated)] text-[var(--text-primary)]'
-                    : 'text-[var(--text-muted)] hover:text-[var(--text-primary)]'
-                )}
-              >
-                {p.label}
-              </button>
-            ))}
+      {/* 2. Data-Driven Timeline (Month / Quarter / Year / YTD / All / Custom) & Currency Bar */}
+      <div className="space-y-2.5">
+        <div className="flex flex-wrap items-center justify-between gap-3">
+          <div className="flex flex-wrap items-center gap-2">
+            <div className="flex flex-wrap items-center gap-1 p-0.5 rounded-lg bg-[var(--bg-surface)] border border-[var(--border-subtle)]">
+              {TIMELINE_MODES.map((m) => (
+                <button
+                  key={m.key}
+                  type="button"
+                  onClick={() => handleSelectTimelineMode(m.key)}
+                  className={cn(
+                    'px-2.5 py-1 text-xs font-semibold rounded-md transition-colors cursor-pointer',
+                    timelineMode === m.key
+                      ? 'bg-[var(--bg-elevated)] text-[var(--text-primary)] shadow-xs'
+                      : 'text-[var(--text-muted)] hover:text-[var(--text-primary)]'
+                  )}
+                >
+                  {m.label}
+                </button>
+              ))}
+            </div>
+
+            {timelineMode === 'ytd' && (
+              <Badge tone="sky">{periodWindow.activeLabel}</Badge>
+            )}
+
+            {timelineMode === 'custom' && (
+              <div className="flex flex-wrap items-center gap-1.5">
+                <DatePicker
+                  value={customFrom ?? periodWindow.dateFrom}
+                  onChange={setCustomFrom}
+                  placeholder="From"
+                />
+                <span className="text-xs text-[var(--text-muted)]">→</span>
+                <DatePicker
+                  value={customTo ?? periodWindow.dateTo}
+                  onChange={setCustomTo}
+                  placeholder="To"
+                />
+              </div>
+            )}
           </div>
 
-          {periodPreset === 'custom' && (
+          {/* Active Date Span & PLN vs baseCurrency Toggle */}
+          <div className="flex items-center gap-2">
+            {periodWindow.dateFrom && periodWindow.dateTo && (
+              <span className="text-xs text-[var(--text-muted)] tabular-nums">
+                {periodWindow.dateFrom} → {periodWindow.dateTo} ({periodWindow.daysInPeriod}d)
+              </span>
+            )}
+
+            {baseCurrency !== 'PLN' && (
+              <div className="flex items-center gap-1 p-0.5 rounded-lg bg-[var(--bg-surface)] border border-[var(--border-subtle)]">
+                <button
+                  type="button"
+                  onClick={() => setDisplayInBase(false)}
+                  className={cn(
+                    'px-2.5 py-1 text-xs font-semibold rounded-md cursor-pointer',
+                    !displayInBase
+                      ? 'bg-[var(--bg-elevated)] text-[var(--text-primary)]'
+                      : 'text-[var(--text-muted)]'
+                  )}
+                >
+                  PLN
+                </button>
+                <button
+                  type="button"
+                  onClick={() => setDisplayInBase(true)}
+                  className={cn(
+                    'px-2.5 py-1 text-xs font-semibold rounded-md cursor-pointer',
+                    displayInBase
+                      ? 'bg-[var(--bg-elevated)] text-[var(--text-primary)]'
+                      : 'text-[var(--text-muted)]'
+                  )}
+                >
+                  {baseCurrency}
+                </button>
+              </div>
+            )}
+          </div>
+        </div>
+
+        {/* Non-Empty Month Picker (only months/years that actually have transaction data!) */}
+        {timelineMode === 'month' && availablePeriods.months.length > 0 && (() => {
+          const activeIdx = availablePeriods.months.findIndex(
+            (m) => m.key === periodWindow.activeKey
+          );
+          const activeYear =
+            periodWindow.activeKey?.slice(0, 4) ??
+            availablePeriods.years[availablePeriods.years.length - 1]?.key;
+          const multiYear = availablePeriods.years.length > 1;
+          const visibleMonths = multiYear
+            ? availablePeriods.months.filter((m) => m.year === activeYear)
+            : availablePeriods.months;
+
+          return (
             <div className="flex flex-wrap items-center gap-1.5">
-              <DatePicker
-                value={customFrom ?? periodWindow.dateFrom}
-                onChange={setCustomFrom}
-                placeholder="From"
-              />
-              <span className="text-xs text-[var(--text-muted)]">→</span>
-              <DatePicker
-                value={customTo ?? periodWindow.dateTo}
-                onChange={setCustomTo}
-                placeholder="To"
-              />
-            </div>
-          )}
-        </div>
-
-        {/* PLN vs baseCurrency Toggle */}
-        <div className="flex items-center gap-2">
-          {periodWindow.dateFrom && periodWindow.dateTo && (
-            <span className="text-xs text-[var(--text-muted)] tabular-nums">
-              {periodWindow.dateFrom} → {periodWindow.dateTo} ({periodWindow.daysInPeriod}d)
-            </span>
-          )}
-
-          {baseCurrency !== 'PLN' && (
-            <div className="flex items-center gap-1 p-0.5 rounded-lg bg-[var(--bg-surface)] border border-[var(--border-subtle)]">
               <button
                 type="button"
-                onClick={() => setDisplayInBase(false)}
-                className={cn(
-                  'px-2.5 py-1 text-xs font-semibold rounded-md cursor-pointer',
-                  !displayInBase
-                    ? 'bg-[var(--bg-elevated)] text-[var(--text-primary)]'
-                    : 'text-[var(--text-muted)]'
-                )}
+                disabled={activeIdx <= 0}
+                onClick={() => {
+                  if (activeIdx > 0) {
+                    setSelectedMonthKey(availablePeriods.months[activeIdx - 1].key);
+                  }
+                }}
+                aria-label="Previous month with data"
+                className="p-1.5 rounded-lg bg-[var(--bg-surface)] border border-[var(--border-subtle)] text-[var(--text-secondary)] hover:text-[var(--text-primary)] disabled:opacity-35 disabled:pointer-events-none cursor-pointer"
               >
-                PLN
+                <ChevronLeft className="w-3.5 h-3.5" />
               </button>
+
+              {multiYear && (
+                <div className="inline-flex items-center gap-1 p-0.5 rounded-lg bg-[var(--bg-surface)] border border-[var(--border-subtle)] mr-1">
+                  {availablePeriods.years.map((yr) => (
+                    <button
+                      key={yr.key}
+                      type="button"
+                      onClick={() => {
+                        const monthsInYr = availablePeriods.months.filter(
+                          (m) => m.year === yr.key
+                        );
+                        if (monthsInYr.length > 0) {
+                          setSelectedMonthKey(monthsInYr[monthsInYr.length - 1].key);
+                        }
+                      }}
+                      className={cn(
+                        'px-2 py-0.5 text-[11px] font-semibold rounded-md cursor-pointer tabular-nums',
+                        activeYear === yr.key
+                          ? 'bg-[var(--bg-elevated)] text-[var(--text-primary)]'
+                          : 'text-[var(--text-muted)] hover:text-[var(--text-primary)]'
+                      )}
+                    >
+                      {yr.label}
+                    </button>
+                  ))}
+                </div>
+              )}
+
+              <div className="flex flex-wrap items-center gap-1">
+                {visibleMonths.map((m) => {
+                  const isActive = m.key === periodWindow.activeKey;
+                  return (
+                    <button
+                      key={m.key}
+                      type="button"
+                      onClick={() => setSelectedMonthKey(m.key)}
+                      className={cn(
+                        'px-2.5 py-1 rounded-lg text-xs font-medium border transition-colors cursor-pointer tabular-nums',
+                        isActive
+                          ? 'bg-[var(--accent-primary-soft)] text-[var(--accent-primary)] border-[var(--accent-primary)] font-semibold'
+                          : 'bg-[var(--bg-surface)] text-[var(--text-secondary)] hover:text-[var(--text-primary)] border-[var(--border-subtle)] hover:bg-[var(--bg-elevated)]'
+                      )}
+                      title={`${m.label} (${m.txCount} transactions)`}
+                    >
+                      {multiYear ? m.monthOnlyLabel : m.shortLabel}
+                    </button>
+                  );
+                })}
+              </div>
+
               <button
                 type="button"
-                onClick={() => setDisplayInBase(true)}
-                className={cn(
-                  'px-2.5 py-1 text-xs font-semibold rounded-md cursor-pointer',
-                  displayInBase
-                    ? 'bg-[var(--bg-elevated)] text-[var(--text-primary)]'
-                    : 'text-[var(--text-muted)]'
-                )}
+                disabled={
+                  activeIdx < 0 || activeIdx >= availablePeriods.months.length - 1
+                }
+                onClick={() => {
+                  if (activeIdx >= 0 && activeIdx < availablePeriods.months.length - 1) {
+                    setSelectedMonthKey(availablePeriods.months[activeIdx + 1].key);
+                  }
+                }}
+                aria-label="Next month with data"
+                className="p-1.5 rounded-lg bg-[var(--bg-surface)] border border-[var(--border-subtle)] text-[var(--text-secondary)] hover:text-[var(--text-primary)] disabled:opacity-35 disabled:pointer-events-none cursor-pointer"
               >
-                {baseCurrency}
+                <ChevronRight className="w-3.5 h-3.5" />
               </button>
             </div>
-          )}
-        </div>
+          );
+        })()}
+
+        {/* Non-Empty Quarter Picker (only quarters that actually have transaction data!) */}
+        {timelineMode === 'quarter' && availablePeriods.quarters.length > 0 && (() => {
+          const activeIdx = availablePeriods.quarters.findIndex(
+            (q) => q.key === periodWindow.activeKey
+          );
+          return (
+            <div className="flex flex-wrap items-center gap-1.5">
+              <button
+                type="button"
+                disabled={activeIdx <= 0}
+                onClick={() => {
+                  if (activeIdx > 0) {
+                    setSelectedQuarterKey(availablePeriods.quarters[activeIdx - 1].key);
+                  }
+                }}
+                aria-label="Previous quarter with data"
+                className="p-1.5 rounded-lg bg-[var(--bg-surface)] border border-[var(--border-subtle)] text-[var(--text-secondary)] hover:text-[var(--text-primary)] disabled:opacity-35 disabled:pointer-events-none cursor-pointer"
+              >
+                <ChevronLeft className="w-3.5 h-3.5" />
+              </button>
+
+              <div className="flex flex-wrap items-center gap-1">
+                {availablePeriods.quarters.map((q) => {
+                  const isActive = q.key === periodWindow.activeKey;
+                  return (
+                    <button
+                      key={q.key}
+                      type="button"
+                      onClick={() => setSelectedQuarterKey(q.key)}
+                      className={cn(
+                        'px-2.5 py-1 rounded-lg text-xs font-medium border transition-colors cursor-pointer tabular-nums',
+                        isActive
+                          ? 'bg-[var(--accent-primary-soft)] text-[var(--accent-primary)] border-[var(--accent-primary)] font-semibold'
+                          : 'bg-[var(--bg-surface)] text-[var(--text-secondary)] hover:text-[var(--text-primary)] border-[var(--border-subtle)] hover:bg-[var(--bg-elevated)]'
+                      )}
+                      title={`${q.label} (${q.txCount} transactions)`}
+                    >
+                      {q.label}
+                    </button>
+                  );
+                })}
+              </div>
+
+              <button
+                type="button"
+                disabled={
+                  activeIdx < 0 || activeIdx >= availablePeriods.quarters.length - 1
+                }
+                onClick={() => {
+                  if (
+                    activeIdx >= 0 &&
+                    activeIdx < availablePeriods.quarters.length - 1
+                  ) {
+                    setSelectedQuarterKey(availablePeriods.quarters[activeIdx + 1].key);
+                  }
+                }}
+                aria-label="Next quarter with data"
+                className="p-1.5 rounded-lg bg-[var(--bg-surface)] border border-[var(--border-subtle)] text-[var(--text-secondary)] hover:text-[var(--text-primary)] disabled:opacity-35 disabled:pointer-events-none cursor-pointer"
+              >
+                <ChevronRight className="w-3.5 h-3.5" />
+              </button>
+            </div>
+          );
+        })()}
+
+        {/* Non-Empty Year Picker (only years that actually have transaction data!) */}
+        {timelineMode === 'year' && availablePeriods.years.length > 0 && (() => {
+          const activeIdx = availablePeriods.years.findIndex(
+            (yr) => yr.key === periodWindow.activeKey
+          );
+          return (
+            <div className="flex flex-wrap items-center gap-1.5">
+              {availablePeriods.years.length > 1 && (
+                <button
+                  type="button"
+                  disabled={activeIdx <= 0}
+                  onClick={() => {
+                    if (activeIdx > 0) {
+                      setSelectedYearKey(availablePeriods.years[activeIdx - 1].key);
+                    }
+                  }}
+                  aria-label="Previous year with data"
+                  className="p-1.5 rounded-lg bg-[var(--bg-surface)] border border-[var(--border-subtle)] text-[var(--text-secondary)] hover:text-[var(--text-primary)] disabled:opacity-35 disabled:pointer-events-none cursor-pointer"
+                >
+                  <ChevronLeft className="w-3.5 h-3.5" />
+                </button>
+              )}
+
+              <div className="flex flex-wrap items-center gap-1">
+                {availablePeriods.years.map((yr) => {
+                  const isActive = yr.key === periodWindow.activeKey;
+                  return (
+                    <button
+                      key={yr.key}
+                      type="button"
+                      onClick={() => setSelectedYearKey(yr.key)}
+                      className={cn(
+                        'px-3 py-1 rounded-lg text-xs font-medium border transition-colors cursor-pointer tabular-nums',
+                        isActive
+                          ? 'bg-[var(--accent-primary-soft)] text-[var(--accent-primary)] border-[var(--accent-primary)] font-semibold'
+                          : 'bg-[var(--bg-surface)] text-[var(--text-secondary)] hover:text-[var(--text-primary)] border-[var(--border-subtle)] hover:bg-[var(--bg-elevated)]'
+                      )}
+                      title={`${yr.label} (${yr.txCount} transactions)`}
+                    >
+                      {yr.label} ({yr.txCount})
+                    </button>
+                  );
+                })}
+              </div>
+
+              {availablePeriods.years.length > 1 && (
+                <button
+                  type="button"
+                  disabled={
+                    activeIdx < 0 || activeIdx >= availablePeriods.years.length - 1
+                  }
+                  onClick={() => {
+                    if (
+                      activeIdx >= 0 &&
+                      activeIdx < availablePeriods.years.length - 1
+                    ) {
+                      setSelectedYearKey(availablePeriods.years[activeIdx + 1].key);
+                    }
+                  }}
+                  aria-label="Next year with data"
+                  className="p-1.5 rounded-lg bg-[var(--bg-surface)] border border-[var(--border-subtle)] text-[var(--text-secondary)] hover:text-[var(--text-primary)] disabled:opacity-35 disabled:pointer-events-none cursor-pointer"
+                >
+                  <ChevronRight className="w-3.5 h-3.5" />
+                </button>
+              )}
+            </div>
+          );
+        })()}
       </div>
 
       {/* 3. Four Cashflow KPI Cards (With Refund & Bill-Split Netting Math) */}
@@ -1019,7 +1304,7 @@ export function ExpensesPage() {
           title={`Gross Spending: ${formatMoney(toDisplayAmount(kpisPln.grossSpending), displayCurrency)} − Refunds & Bill Splits: ${formatMoney(toDisplayAmount(kpisPln.offsetTotal), displayCurrency)}`}
         >
           <div className="flex items-center justify-between text-xs text-[var(--text-secondary)]">
-            <span>Real Net Spending</span>
+            <span>Real Net Spending ({periodWindow.activeLabel})</span>
             {kpisPln.spendingDeltaPct !== null && (
               <Badge tone={kpisPln.spendingDeltaPct <= 0 ? 'positive' : 'negative'}>
                 {kpisPln.spendingDeltaPct > 0 ? '+' : ''}
@@ -1134,6 +1419,202 @@ export function ExpensesPage() {
           </div>
         </Card>
       </div>
+
+      {/* 3.5 Interactive Cashflow Timeline (Per Month / Per Quarter / Per Year — Only Periods With Data) */}
+      {timelineChartData.length > 0 && (
+        <Card className="p-5 space-y-4">
+          <div className="flex flex-wrap items-center justify-between gap-3">
+            <div>
+              <h2 className="text-sm font-semibold">Cashflow Timeline</h2>
+              <p className="text-xs text-[var(--text-secondary)] mt-0.5">
+                Only periods with synced data · Click any {chartGranularity} bar to inspect it
+              </p>
+            </div>
+
+            <div className="flex flex-wrap items-center gap-3">
+              <div className="hidden sm:flex items-center gap-3 text-[11px] text-[var(--text-secondary)]">
+                <span className="inline-flex items-center gap-1.5">
+                  <span className="w-2.5 h-2.5 rounded-xs bg-[#10b981]" />
+                  Real Income
+                </span>
+                <span className="inline-flex items-center gap-1.5">
+                  <span className="w-2.5 h-2.5 rounded-xs bg-[#f97316]" />
+                  Real Net Spending
+                </span>
+              </div>
+
+              <div className="inline-flex items-center gap-1 p-0.5 rounded-lg bg-[var(--bg-elevated)] border border-[var(--border-subtle)] text-xs">
+                {(
+                  [
+                    { key: 'month', label: 'Per Month' },
+                    { key: 'quarter', label: 'Per Quarter' },
+                    { key: 'year', label: 'Per Year' },
+                  ] as const
+                ).map((g) => (
+                  <button
+                    key={g.key}
+                    type="button"
+                    onClick={() => {
+                      setChartGranularity(g.key);
+                      setTimelineMode(g.key);
+                    }}
+                    className={cn(
+                      'px-2.5 py-1 rounded-md font-medium transition-colors cursor-pointer',
+                      chartGranularity === g.key
+                        ? 'bg-[var(--bg-surface)] text-[var(--text-primary)] shadow-xs'
+                        : 'text-[var(--text-muted)] hover:text-[var(--text-primary)]'
+                    )}
+                  >
+                    {g.label}
+                  </button>
+                ))}
+              </div>
+            </div>
+          </div>
+
+          <div className="h-[205px]">
+            <ResponsiveContainer width="100%" height="100%">
+              <BarChart
+                data={timelineChartData}
+                margin={{ top: 6, right: 8, left: 0, bottom: 0 }}
+                onClick={(state) => {
+                  const idx = state?.activeTooltipIndex;
+                  if (typeof idx === 'number' && timelineChartData[idx]) {
+                    const clickedKey = timelineChartData[idx].key;
+                    setTimelineMode(chartGranularity);
+                    if (chartGranularity === 'month') setSelectedMonthKey(clickedKey);
+                    else if (chartGranularity === 'quarter')
+                      setSelectedQuarterKey(clickedKey);
+                    else setSelectedYearKey(clickedKey);
+                  }
+                }}
+                className="cursor-pointer"
+              >
+                <CartesianGrid
+                  strokeDasharray="3 3"
+                  vertical={false}
+                  stroke="var(--border-subtle)"
+                />
+                <XAxis
+                  dataKey="shortLabel"
+                  tick={{ fontSize: 11, fill: 'var(--text-muted)' }}
+                  axisLine={false}
+                  tickLine={false}
+                />
+                <YAxis
+                  width={68}
+                  tick={{ fontSize: 11, fill: 'var(--text-muted)' }}
+                  axisLine={false}
+                  tickLine={false}
+                  tickFormatter={(val: number) =>
+                    privacyBlur
+                      ? '•••'
+                      : formatMoney(val, displayCurrency, { compact: true })
+                  }
+                />
+                <Tooltip
+                  cursor={{ fill: 'var(--bg-elevated)', opacity: 0.45 }}
+                  content={({ active, payload }) => {
+                    if (!active || !payload || payload.length === 0) return null;
+                    const bucket = payload[0]?.payload as
+                      | (typeof timelineChartData)[number]
+                      | undefined;
+                    if (!bucket) return null;
+                    const fmt = (n: number, signed = false) =>
+                      privacyBlur
+                        ? '•••'
+                        : formatMoney(n, displayCurrency, { signed });
+
+                    return (
+                      <div className="wp-card p-3 text-xs space-y-1.5 shadow-lg border border-[var(--border-strong)] tabular-nums">
+                        <div className="font-semibold text-[var(--text-primary)] flex items-center justify-between gap-4">
+                          <span>{bucket.label}</span>
+                          <span className="text-[11px] text-[var(--text-muted)] font-normal">
+                            {bucket.txCount} tx
+                          </span>
+                        </div>
+                        <div className="flex items-center justify-between gap-4">
+                          <span className="text-[var(--text-secondary)]">Real Income:</span>
+                          <span className="font-semibold text-[var(--positive)]">
+                            {fmt(bucket.incomeDisplay)}
+                          </span>
+                        </div>
+                        <div className="flex items-center justify-between gap-4">
+                          <span className="text-[var(--text-secondary)]">
+                            Real Net Spending:
+                          </span>
+                          <span className="font-semibold text-[#f97316]">
+                            {fmt(bucket.realNetSpendingDisplay)}
+                          </span>
+                        </div>
+                        {bucket.offsetDisplay > 0 && (
+                          <div className="flex items-center justify-between gap-4 text-[11px] text-[var(--fx-accent)]">
+                            <span>Refunds &amp; Splits deducted:</span>
+                            <span>−{fmt(bucket.offsetDisplay)}</span>
+                          </div>
+                        )}
+                        <div className="pt-1 border-t border-[var(--border-subtle)] flex items-center justify-between gap-4">
+                          <span className="text-[var(--text-secondary)]">Net Cashflow:</span>
+                          <span
+                            className={cn(
+                              'font-bold',
+                              bucket.netCashflowDisplay >= 0
+                                ? 'text-[var(--positive)]'
+                                : 'text-[var(--negative)]'
+                            )}
+                          >
+                            {fmt(bucket.netCashflowDisplay, true)}
+                          </span>
+                        </div>
+                      </div>
+                    );
+                  }}
+                />
+                <Bar
+                  dataKey="incomeDisplay"
+                  name="Real Income"
+                  radius={[4, 4, 0, 0]}
+                  maxBarSize={32}
+                  isAnimationActive={false}
+                >
+                  {timelineChartData.map((entry) => {
+                    const isFocused =
+                      timelineMode !== chartGranularity ||
+                      periodWindow.activeKey === entry.key;
+                    return (
+                      <Cell
+                        key={`inc-${entry.key}`}
+                        fill="#10b981"
+                        fillOpacity={isFocused ? 0.95 : 0.35}
+                      />
+                    );
+                  })}
+                </Bar>
+                <Bar
+                  dataKey="spendingDisplay"
+                  name="Real Net Spending"
+                  radius={[4, 4, 0, 0]}
+                  maxBarSize={32}
+                  isAnimationActive={false}
+                >
+                  {timelineChartData.map((entry) => {
+                    const isFocused =
+                      timelineMode !== chartGranularity ||
+                      periodWindow.activeKey === entry.key;
+                    return (
+                      <Cell
+                        key={`sp-${entry.key}`}
+                        fill="#f97316"
+                        fillOpacity={isFocused ? 0.95 : 0.35}
+                      />
+                    );
+                  })}
+                </Bar>
+              </BarChart>
+            </ResponsiveContainer>
+          </div>
+        </Card>
+      )}
 
       {/* 4. Category Breakdown Donut + Ranked Click-to-Filter Bars */}
       {categoryBreakdownPln.length > 0 && (

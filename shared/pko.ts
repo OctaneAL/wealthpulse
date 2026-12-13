@@ -417,16 +417,69 @@ export function groupTransactionsByMerchant(
   );
 }
 
-export type ExpensePeriodPreset =
-  | 'this_month'
-  | 'last_month'
-  | '30d'
-  | '90d'
+export type ExpenseTimelineMode =
+  | 'month'
+  | 'quarter'
+  | 'year'
   | 'ytd'
   | 'all'
   | 'custom';
 
+export type ExpenseTimelineGranularity = 'month' | 'quarter' | 'year';
+
+const SHORT_MONTH_NAMES = [
+  'Jan',
+  'Feb',
+  'Mar',
+  'Apr',
+  'May',
+  'Jun',
+  'Jul',
+  'Aug',
+  'Sep',
+  'Oct',
+  'Nov',
+  'Dec',
+] as const;
+
+export interface ExpenseMonthOption {
+  key: string; // 'YYYY-MM'
+  year: string; // 'YYYY'
+  month: number; // 1..12
+  label: string; // 'Dec 2026'
+  shortLabel: string; // "Dec '26"
+  monthOnlyLabel: string; // 'Dec'
+  txCount: number;
+}
+
+export interface ExpenseQuarterOption {
+  key: string; // 'YYYY-Q1'..'YYYY-Q4'
+  year: string; // 'YYYY'
+  quarter: 1 | 2 | 3 | 4;
+  label: string; // 'Q4 2026'
+  shortLabel: string; // "Q4 '26"
+  quarterOnlyLabel: string; // 'Q4'
+  txCount: number;
+}
+
+export interface ExpenseYearOption {
+  key: string; // 'YYYY'
+  label: string; // '2026'
+  txCount: number;
+}
+
+export interface AvailableExpensePeriods {
+  months: ExpenseMonthOption[];
+  quarters: ExpenseQuarterOption[];
+  years: ExpenseYearOption[];
+  minDate: string | null;
+  maxDate: string | null;
+}
+
 export interface ExpensePeriodWindow {
+  mode: ExpenseTimelineMode;
+  activeKey: string | null;
+  activeLabel: string;
   dateFrom: string | null;
   dateTo: string | null;
   daysInPeriod: number;
@@ -442,18 +495,137 @@ function lastDayOfMonth(year: number, month: number): string {
   return `${y}-${m}-${d}`;
 }
 
-export function computeExpensePeriodWindow(
-  preset: ExpensePeriodPreset,
+function formatMonthLabels(yearStr: string, month: number) {
+  const mName = SHORT_MONTH_NAMES[month - 1] ?? 'Jan';
+  const shortYear = yearStr.slice(-2);
+  return {
+    label: `${mName} ${yearStr}`,
+    shortLabel: `${mName} '${shortYear}`,
+    monthOnlyLabel: mName,
+  };
+}
+
+function formatQuarterLabels(yearStr: string, quarter: 1 | 2 | 3 | 4) {
+  const shortYear = yearStr.slice(-2);
+  return {
+    label: `Q${quarter} ${yearStr}`,
+    shortLabel: `Q${quarter} '${shortYear}`,
+    quarterOnlyLabel: `Q${quarter}`,
+  };
+}
+
+/**
+ * Scans transactions and returns ONLY the calendar months, quarters, and years
+ * that actually contain transaction data, sorted chronologically ascending.
+ */
+export function extractAvailableExpensePeriods(
+  allTransactions: readonly Pick<PkoTransaction, 'bookingDate'>[]
+): AvailableExpensePeriods {
+  const monthCounts = new Map<string, number>();
+  const quarterCounts = new Map<string, number>();
+  const yearCounts = new Map<string, number>();
+
+  let minDate: string | null = null;
+  let maxDate: string | null = null;
+
+  for (const tx of allTransactions) {
+    const d = tx.bookingDate;
+    if (!isValidDateString(d)) continue;
+    if (minDate === null || d < minDate) minDate = d;
+    if (maxDate === null || d > maxDate) maxDate = d;
+
+    const yearStr = d.slice(0, 4);
+    const monthNum = Number(d.slice(5, 7));
+    const monthKey = d.slice(0, 7);
+    const quarterNum = (Math.floor((monthNum - 1) / 3) + 1) as 1 | 2 | 3 | 4;
+    const quarterKey = `${yearStr}-Q${quarterNum}`;
+
+    monthCounts.set(monthKey, (monthCounts.get(monthKey) ?? 0) + 1);
+    quarterCounts.set(quarterKey, (quarterCounts.get(quarterKey) ?? 0) + 1);
+    yearCounts.set(yearStr, (yearCounts.get(yearStr) ?? 0) + 1);
+  }
+
+  const months: ExpenseMonthOption[] = Array.from(monthCounts.entries())
+    .sort((a, b) => a[0].localeCompare(b[0]))
+    .map(([key, txCount]) => {
+      const year = key.slice(0, 4);
+      const month = Number(key.slice(5, 7));
+      return {
+        key,
+        year,
+        month,
+        ...formatMonthLabels(year, month),
+        txCount,
+      };
+    });
+
+  const quarters: ExpenseQuarterOption[] = Array.from(quarterCounts.entries())
+    .sort((a, b) => a[0].localeCompare(b[0]))
+    .map(([key, txCount]) => {
+      const year = key.slice(0, 4);
+      const quarter = Number(key.slice(6, 7)) as 1 | 2 | 3 | 4;
+      return {
+        key,
+        year,
+        quarter,
+        ...formatQuarterLabels(year, quarter),
+        txCount,
+      };
+    });
+
+  const years: ExpenseYearOption[] = Array.from(yearCounts.entries())
+    .sort((a, b) => a[0].localeCompare(b[0]))
+    .map(([key, txCount]) => ({
+      key,
+      label: key,
+      txCount,
+    }));
+
+  return {
+    months,
+    quarters,
+    years,
+    minDate,
+    maxDate,
+  };
+}
+
+function maxDateInWindow(
+  allTransactions: readonly Pick<PkoTransaction, 'bookingDate'>[],
+  from: string,
+  to: string
+): string | null {
+  let max: string | null = null;
+  for (const tx of allTransactions) {
+    if (tx.bookingDate >= from && tx.bookingDate <= to) {
+      if (max === null || tx.bookingDate > max) max = tx.bookingDate;
+    }
+  }
+  return max;
+}
+
+/**
+ * Computes the active date window, effective burn-rate day count, and calendar-aligned
+ * prior comparison window for `Month`, `Quarter`, `Year`, `YTD`, `All`, or `Custom`.
+ */
+export function computeExpenseTimelineWindow(
+  mode: ExpenseTimelineMode,
+  selectedKey: string | null,
   todayStr: string,
   allTransactions: readonly Pick<PkoTransaction, 'bookingDate'>[],
   customFrom?: string | null,
   customTo?: string | null
 ): ExpensePeriodWindow {
-  const { year, month } = parseDateParts(todayStr);
+  const { year: todayYear, month: todayMonth } = parseDateParts(todayStr);
+  const todayYearStr = String(todayYear).padStart(4, '0');
+  const available = extractAvailableExpensePeriods(allTransactions);
 
-  if (preset === 'all') {
-    if (allTransactions.length === 0) {
+  if (mode === 'all') {
+    if (!available.minDate || !available.maxDate) {
       return {
+        mode,
+        activeKey: null,
+        activeLabel: 'All History',
         dateFrom: null,
         dateTo: null,
         daysInPeriod: 1,
@@ -461,63 +633,344 @@ export function computeExpensePeriodWindow(
         prevDateTo: null,
       };
     }
-    let minDate = allTransactions[0].bookingDate;
-    let maxDate = allTransactions[0].bookingDate;
-    for (const tx of allTransactions) {
-      if (tx.bookingDate < minDate) minDate = tx.bookingDate;
-      if (tx.bookingDate > maxDate) maxDate = tx.bookingDate;
-    }
-    const days = Math.max(1, diffCalendarDays(minDate, maxDate) + 1);
+    const days = Math.max(1, diffCalendarDays(available.minDate, available.maxDate) + 1);
     return {
-      dateFrom: minDate,
-      dateTo: maxDate,
+      mode,
+      activeKey: 'all',
+      activeLabel: 'All History',
+      dateFrom: available.minDate,
+      dateTo: available.maxDate,
       daysInPeriod: days,
       prevDateFrom: null,
       prevDateTo: null,
     };
   }
 
-  let dateFrom: string;
-  let dateTo: string;
+  if (mode === 'month') {
+    const fallbackMonthKey = `${todayYearStr}-${String(todayMonth).padStart(2, '0')}`;
+    const validOption =
+      (selectedKey
+        ? available.months.find((m) => m.key === selectedKey)
+        : undefined) ?? available.months[available.months.length - 1];
 
-  if (preset === 'this_month') {
-    dateFrom = `${String(year).padStart(4, '0')}-${String(month).padStart(2, '0')}-01`;
-    dateTo = todayStr;
-  } else if (preset === 'last_month') {
-    const prevYear = month === 1 ? year - 1 : year;
-    const prevMonth = month === 1 ? 12 : month - 1;
-    dateFrom = `${String(prevYear).padStart(4, '0')}-${String(prevMonth).padStart(2, '0')}-01`;
-    dateTo = lastDayOfMonth(prevYear, prevMonth);
-  } else if (preset === '30d') {
-    dateFrom = addDaysToDateString(todayStr, -29);
-    dateTo = todayStr;
-  } else if (preset === '90d') {
-    dateFrom = addDaysToDateString(todayStr, -89);
-    dateTo = todayStr;
-  } else if (preset === 'ytd') {
-    dateFrom = `${String(year).padStart(4, '0')}-01-01`;
-    dateTo = todayStr;
-  } else {
-    const validFrom =
-      customFrom && isValidDateString(customFrom)
-        ? customFrom
-        : addDaysToDateString(todayStr, -29);
-    const validTo = customTo && isValidDateString(customTo) ? customTo : todayStr;
-    dateFrom = validFrom <= validTo ? validFrom : validTo;
-    dateTo = validFrom <= validTo ? validTo : validFrom;
+    const activeKey = validOption?.key ?? fallbackMonthKey;
+    const y = Number(activeKey.slice(0, 4));
+    const m = Number(activeKey.slice(5, 7));
+    const yStr = String(y).padStart(4, '0');
+    const mStr = String(m).padStart(2, '0');
+
+    const monthStart = `${yStr}-${mStr}-01`;
+    const monthEndFull = lastDayOfMonth(y, m);
+    const isCurrentInProgress = todayStr >= monthStart && todayStr < monthEndFull;
+    const latestTx = maxDateInWindow(allTransactions, monthStart, monthEndFull);
+    const dateTo = isCurrentInProgress
+      ? latestTx && latestTx > todayStr
+        ? latestTx
+        : todayStr
+      : monthEndFull;
+
+    const prevY = m === 1 ? y - 1 : y;
+    const prevM = m === 1 ? 12 : m - 1;
+    const prevStart = `${String(prevY).padStart(4, '0')}-${String(prevM).padStart(2, '0')}-01`;
+    const prevEndFull = lastDayOfMonth(prevY, prevM);
+    const prevDateTo = isCurrentInProgress
+      ? (() => {
+          const elapsed = diffCalendarDays(monthStart, dateTo);
+          const paced = addDaysToDateString(prevStart, elapsed);
+          return paced < prevEndFull ? paced : prevEndFull;
+        })()
+      : prevEndFull;
+
+    const burnStart =
+      available.minDate && available.minDate > monthStart && available.minDate <= dateTo
+        ? available.minDate
+        : monthStart;
+
+    return {
+      mode,
+      activeKey,
+      activeLabel: validOption?.label ?? formatMonthLabels(yStr, m).label,
+      dateFrom: monthStart,
+      dateTo,
+      daysInPeriod: Math.max(1, diffCalendarDays(burnStart, dateTo) + 1),
+      prevDateFrom: prevStart,
+      prevDateTo,
+    };
   }
+
+  if (mode === 'quarter') {
+    const todayQ = (Math.floor((todayMonth - 1) / 3) + 1) as 1 | 2 | 3 | 4;
+    const fallbackQKey = `${todayYearStr}-Q${todayQ}`;
+    const validOption =
+      (selectedKey
+        ? available.quarters.find((q) => q.key === selectedKey)
+        : undefined) ?? available.quarters[available.quarters.length - 1];
+
+    const activeKey = validOption?.key ?? fallbackQKey;
+    const y = Number(activeKey.slice(0, 4));
+    const q = Number(activeKey.slice(6, 7)) as 1 | 2 | 3 | 4;
+    const yStr = String(y).padStart(4, '0');
+
+    const startMonth = (q - 1) * 3 + 1;
+    const endMonth = q * 3;
+    const qStart = `${yStr}-${String(startMonth).padStart(2, '0')}-01`;
+    const qEndFull = lastDayOfMonth(y, endMonth);
+    const isCurrentInProgress = todayStr >= qStart && todayStr < qEndFull;
+    const latestTx = maxDateInWindow(allTransactions, qStart, qEndFull);
+    const dateTo = isCurrentInProgress
+      ? latestTx && latestTx > todayStr
+        ? latestTx
+        : todayStr
+      : qEndFull;
+
+    const prevQ = (q === 1 ? 4 : q - 1) as 1 | 2 | 3 | 4;
+    const prevY = q === 1 ? y - 1 : y;
+    const prevStartMonth = (prevQ - 1) * 3 + 1;
+    const prevEndMonth = prevQ * 3;
+    const prevStart = `${String(prevY).padStart(4, '0')}-${String(prevStartMonth).padStart(2, '0')}-01`;
+    const prevEndFull = lastDayOfMonth(prevY, prevEndMonth);
+    const prevDateTo = isCurrentInProgress
+      ? (() => {
+          const elapsed = diffCalendarDays(qStart, dateTo);
+          const paced = addDaysToDateString(prevStart, elapsed);
+          return paced < prevEndFull ? paced : prevEndFull;
+        })()
+      : prevEndFull;
+
+    const burnStart =
+      available.minDate && available.minDate > qStart && available.minDate <= dateTo
+        ? available.minDate
+        : qStart;
+
+    return {
+      mode,
+      activeKey,
+      activeLabel: validOption?.label ?? formatQuarterLabels(yStr, q).label,
+      dateFrom: qStart,
+      dateTo,
+      daysInPeriod: Math.max(1, diffCalendarDays(burnStart, dateTo) + 1),
+      prevDateFrom: prevStart,
+      prevDateTo,
+    };
+  }
+
+  if (mode === 'year') {
+    const validOption =
+      (selectedKey
+        ? available.years.find((yr) => yr.key === selectedKey)
+        : undefined) ?? available.years[available.years.length - 1];
+
+    const activeKey = validOption?.key ?? todayYearStr;
+    const y = Number(activeKey);
+    const yStart = `${activeKey}-01-01`;
+    const yEndFull = `${activeKey}-12-31`;
+    const isCurrentInProgress = todayStr >= yStart && todayStr < yEndFull;
+    const latestTx = maxDateInWindow(allTransactions, yStart, yEndFull);
+    const dateTo = isCurrentInProgress
+      ? latestTx && latestTx > todayStr
+        ? latestTx
+        : todayStr
+      : yEndFull;
+
+    const prevYStr = String(y - 1).padStart(4, '0');
+    const prevStart = `${prevYStr}-01-01`;
+    const prevEndFull = `${prevYStr}-12-31`;
+    const prevDateTo = isCurrentInProgress
+      ? (() => {
+          const elapsed = diffCalendarDays(yStart, dateTo);
+          const paced = addDaysToDateString(prevStart, elapsed);
+          return paced < prevEndFull ? paced : prevEndFull;
+        })()
+      : prevEndFull;
+
+    const burnStart =
+      available.minDate && available.minDate > yStart && available.minDate <= dateTo
+        ? available.minDate
+        : yStart;
+
+    return {
+      mode,
+      activeKey,
+      activeLabel: activeKey,
+      dateFrom: yStart,
+      dateTo,
+      daysInPeriod: Math.max(1, diffCalendarDays(burnStart, dateTo) + 1),
+      prevDateFrom: prevStart,
+      prevDateTo,
+    };
+  }
+
+  if (mode === 'ytd') {
+    // Prefer current Warsaw year if it has data; otherwise fall back to latest year that actually has data
+    const hasTodayYearData = available.years.some((yr) => yr.key === todayYearStr);
+    const targetYearStr =
+      hasTodayYearData || available.years.length === 0
+        ? todayYearStr
+        : available.years[available.years.length - 1].key;
+
+    const y = Number(targetYearStr);
+    const yStart = `${targetYearStr}-01-01`;
+    const yEndFull = `${targetYearStr}-12-31`;
+    const latestTx = maxDateInWindow(allTransactions, yStart, yEndFull);
+    const dateTo =
+      targetYearStr === todayYearStr
+        ? latestTx && latestTx > todayStr
+          ? latestTx
+          : todayStr
+        : latestTx ?? yEndFull;
+
+    const elapsed = Math.max(0, diffCalendarDays(yStart, dateTo));
+    const prevYStr = String(y - 1).padStart(4, '0');
+    const prevStart = `${prevYStr}-01-01`;
+    const prevEndFull = `${prevYStr}-12-31`;
+    const pacedPrev = addDaysToDateString(prevStart, elapsed);
+    const prevDateTo = pacedPrev < prevEndFull ? pacedPrev : prevEndFull;
+
+    const burnStart =
+      available.minDate && available.minDate > yStart && available.minDate <= dateTo
+        ? available.minDate
+        : yStart;
+
+    return {
+      mode,
+      activeKey: `${targetYearStr}-YTD`,
+      activeLabel: `${targetYearStr} YTD`,
+      dateFrom: yStart,
+      dateTo,
+      daysInPeriod: Math.max(1, diffCalendarDays(burnStart, dateTo) + 1),
+      prevDateFrom: prevStart,
+      prevDateTo,
+    };
+  }
+
+  // Custom range
+  const validFrom =
+    customFrom && isValidDateString(customFrom)
+      ? customFrom
+      : addDaysToDateString(todayStr, -29);
+  const validTo = customTo && isValidDateString(customTo) ? customTo : todayStr;
+  const dateFrom = validFrom <= validTo ? validFrom : validTo;
+  const dateTo = validFrom <= validTo ? validTo : validFrom;
 
   const daysInPeriod = Math.max(1, diffCalendarDays(dateFrom, dateTo) + 1);
   const prevDateTo = addDaysToDateString(dateFrom, -1);
   const prevDateFrom = addDaysToDateString(prevDateTo, -(daysInPeriod - 1));
 
   return {
+    mode,
+    activeKey: 'custom',
+    activeLabel: `${dateFrom} → ${dateTo}`,
     dateFrom,
     dateTo,
     daysInPeriod,
     prevDateFrom,
     prevDateTo,
   };
+}
+
+export interface ExpenseTimelineBucket {
+  key: string; // '2026-12' | '2026-Q4' | '2026'
+  label: string; // 'Dec 2026' | 'Q4 2026' | '2026'
+  shortLabel: string; // "Dec '26" | "Q4 '26" | '2026'
+  grossSpending: number;
+  offsetTotal: number;
+  realNetSpending: number;
+  realIncome: number;
+  netCashflow: number;
+  txCount: number;
+}
+
+/**
+ * Aggregates transactions into chronological Month, Quarter, or Year buckets,
+ * returning ONLY buckets that actually have data (never empty months/years).
+ */
+export function computeExpenseTimelineBuckets(
+  allTransactions: readonly Pick<
+    PkoTransaction,
+    'bookingDate' | 'amount' | 'direction' | 'isExcluded'
+  >[],
+  granularity: ExpenseTimelineGranularity
+): ExpenseTimelineBucket[] {
+  const buckets = new Map<
+    string,
+    {
+      label: string;
+      shortLabel: string;
+      gross: number;
+      offset: number;
+      income: number;
+      txCount: number;
+    }
+  >();
+
+  for (const tx of allTransactions) {
+    const d = tx.bookingDate;
+    if (!isValidDateString(d)) continue;
+
+    const yearStr = d.slice(0, 4);
+    const monthNum = Number(d.slice(5, 7));
+
+    let key: string;
+    let label: string;
+    let shortLabel: string;
+
+    if (granularity === 'month') {
+      key = d.slice(0, 7);
+      const fmt = formatMonthLabels(yearStr, monthNum);
+      label = fmt.label;
+      shortLabel = fmt.shortLabel;
+    } else if (granularity === 'quarter') {
+      const q = (Math.floor((monthNum - 1) / 3) + 1) as 1 | 2 | 3 | 4;
+      key = `${yearStr}-Q${q}`;
+      const fmt = formatQuarterLabels(yearStr, q);
+      label = fmt.label;
+      shortLabel = fmt.shortLabel;
+    } else {
+      key = yearStr;
+      label = yearStr;
+      shortLabel = yearStr;
+    }
+
+    let entry = buckets.get(key);
+    if (!entry) {
+      entry = { label, shortLabel, gross: 0, offset: 0, income: 0, txCount: 0 };
+      buckets.set(key, entry);
+    }
+
+    entry.txCount++;
+    if (tx.isExcluded || tx.direction === 'transfer') continue;
+
+    const amt = Math.abs(Number(tx.amount) || 0);
+    if (tx.direction === 'expense') {
+      entry.gross += amt;
+    } else if (tx.direction === 'offset') {
+      entry.offset += amt;
+    } else if (tx.direction === 'income') {
+      entry.income += amt;
+    }
+  }
+
+  return Array.from(buckets.entries())
+    .sort((a, b) => a[0].localeCompare(b[0]))
+    .map(([key, b]) => {
+      const grossSpending = Number(b.gross.toFixed(2));
+      const offsetTotal = Number(b.offset.toFixed(2));
+      const realNetSpending = Number((grossSpending - offsetTotal).toFixed(2));
+      const realIncome = Number(b.income.toFixed(2));
+      const netCashflow = Number((realIncome - realNetSpending).toFixed(2));
+
+      return {
+        key,
+        label: b.label,
+        shortLabel: b.shortLabel,
+        grossSpending,
+        offsetTotal,
+        realNetSpending,
+        realIncome,
+        netCashflow,
+        txCount: b.txCount,
+      };
+    });
 }
 
 export function filterTransactionsByDateRange<T extends Pick<PkoTransaction, 'bookingDate'>>(

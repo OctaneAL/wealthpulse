@@ -4,6 +4,9 @@ import {
   cleanPkoRemittanceAndMerchant,
   computeCategoryBreakdown,
   computeExpenseCashflowKpis,
+  computeExpenseTimelineBuckets,
+  computeExpenseTimelineWindow,
+  extractAvailableExpensePeriods,
   groupTransactionsByMerchant,
   isPaymentGatewayName,
   isTransactionNeedsReview,
@@ -736,6 +739,66 @@ describe('PKO PSD2 Normalizer, Polish Cleaner, Offset Netting & Rule Precedence'
     // Only 3 HTTP calls total: 1 MF White List + 1 KRS API + 1 OSM Nominatim (Biedronka was 0 calls, 2nd Chleboteka was deduplicated!)
     expect(mockOpenDataFetch).toHaveBeenCalledTimes(3);
   });
+
+  it('extracts ONLY months, quarters, and years with data and computes calendar-aligned windows & buckets', () => {
+    const sampleTxs: Array<
+      Pick<PkoTransaction, 'bookingDate' | 'amount' | 'direction' | 'isExcluded'>
+    > = [
+      { bookingDate: '2026-06-18', amount: 300, direction: 'expense', isExcluded: false },
+      { bookingDate: '2026-07-05', amount: 500, direction: 'expense', isExcluded: false },
+      { bookingDate: '2026-07-06', amount: 100, direction: 'offset', isExcluded: false },
+      { bookingDate: '2026-12-10', amount: 10000, direction: 'income', isExcluded: false },
+      { bookingDate: '2026-12-12', amount: 400, direction: 'expense', isExcluded: false },
+      { bookingDate: '2026-12-12', amount: 2000, direction: 'transfer', isExcluded: true },
+    ];
+
+    const available = extractAvailableExpensePeriods(sampleTxs);
+    // Only months, quarters, and years that actually have rows are included (no Q1, no Aug-Nov, no 2025!)
+    expect(available.months.map((m) => m.key)).toEqual(['2026-06', '2026-07', '2026-12']);
+    expect(available.quarters.map((q) => q.key)).toEqual(['2026-Q2', '2026-Q3', '2026-Q4']);
+    expect(available.years.map((y) => y.key)).toEqual(['2026']);
+
+    // Default Month window lands on latest month with data ('2026-12'), in-progress up to today '2026-12-13'
+    const latestMonthWin = computeExpenseTimelineWindow('month', null, '2026-12-13', sampleTxs);
+    expect(latestMonthWin.activeKey).toBe('2026-12');
+    expect(latestMonthWin.dateFrom).toBe('2026-12-01');
+    expect(latestMonthWin.dateTo).toBe('2026-12-13');
+    expect(latestMonthWin.prevDateFrom).toBe('2026-11-01');
+    expect(latestMonthWin.prevDateTo).toBe('2026-11-13');
+
+    // Completed past month ('2026-07') spans full July and compares against full June
+    const julyWin = computeExpenseTimelineWindow('month', '2026-07', '2026-12-13', sampleTxs);
+    expect(julyWin.dateFrom).toBe('2026-07-01');
+    expect(julyWin.dateTo).toBe('2026-07-31');
+    expect(julyWin.daysInPeriod).toBe(31);
+    expect(julyWin.prevDateFrom).toBe('2026-06-01');
+    expect(julyWin.prevDateTo).toBe('2026-06-30');
+
+    // Completed Quarter ('2026-Q3') spans Jul 1 -> Sep 30 and compares against Q2 (Apr 1 -> Jun 30)
+    const q3Win = computeExpenseTimelineWindow('quarter', '2026-Q3', '2026-12-13', sampleTxs);
+    expect(q3Win.dateFrom).toBe('2026-07-01');
+    expect(q3Win.dateTo).toBe('2026-09-30');
+    expect(q3Win.prevDateFrom).toBe('2026-04-01');
+    expect(q3Win.prevDateTo).toBe('2026-06-30');
+
+    // YTD clamps burn-rate day count start to earliest synced date ('2026-06-18' -> '2026-12-13' = 179 days, not 347!)
+    const ytdWin = computeExpenseTimelineWindow('ytd', null, '2026-12-13', sampleTxs);
+    expect(ytdWin.activeLabel).toBe('2026 YTD');
+    expect(ytdWin.dateFrom).toBe('2026-01-01');
+    expect(ytdWin.dateTo).toBe('2026-12-13');
+    expect(ytdWin.daysInPeriod).toBe(179);
+
+    // Monthly & Quarterly bucket aggregation omits empty buckets and nets offsets properly
+    const monthBuckets = computeExpenseTimelineBuckets(sampleTxs, 'month');
+    expect(monthBuckets.map((b) => b.key)).toEqual(['2026-06', '2026-07', '2026-12']);
+    expect(monthBuckets[1].realNetSpending).toBe(400); // 500 gross - 100 offset
+    expect(monthBuckets[2].realIncome).toBe(10000);
+    expect(monthBuckets[2].netCashflow).toBe(9600);
+
+    const quarterBuckets = computeExpenseTimelineBuckets(sampleTxs, 'quarter');
+    expect(quarterBuckets.map((b) => b.key)).toEqual(['2026-Q2', '2026-Q3', '2026-Q4']);
+  });
 });
+
 
 

@@ -26,16 +26,11 @@ import {
   X,
 } from 'lucide-react';
 import {
-  Bar,
-  BarChart,
-  CartesianGrid,
   Cell,
   Pie,
   PieChart,
   ResponsiveContainer,
   Tooltip,
-  XAxis,
-  YAxis,
 } from 'recharts';
 import { formatDisplayDate, getTodayInTimeZone } from '@shared/dates';
 import { convertCurrency, formatMoney } from '@shared/fx';
@@ -43,7 +38,6 @@ import {
   CATEGORY_COLORS,
   computeCategoryBreakdown,
   computeExpenseCashflowKpis,
-  computeExpenseTimelineBuckets,
   computeExpenseTimelineWindow,
   deriveModePresetChanges,
   extractAvailableExpensePeriods,
@@ -63,12 +57,17 @@ import {
   type PkoCategoryRule,
   type PkoTransaction,
 } from '@shared/schemas';
+import { BurnCurveCard } from '../components/expenses/BurnCurveCard';
+import { CashflowAndStackedCard } from '../components/expenses/CashflowAndStackedCard';
 import {
   formatPlainModeLabel,
   MerchantGroupTriage,
   SPENDING_CATEGORIES,
 } from '../components/expenses/MerchantGroupTriage';
 import { QuickTriageCard } from '../components/expenses/QuickTriageCard';
+import { RecurringAndMerchantsPanel } from '../components/expenses/RecurringAndMerchantsPanel';
+import { SpendCalendarHeatmap } from '../components/expenses/SpendCalendarHeatmap';
+import { WealthSpendingBridgeCard } from '../components/expenses/WealthSpendingBridgeCard';
 import { DatePicker } from '../components/ui/DatePicker';
 import {
   Badge,
@@ -119,9 +118,14 @@ interface PendingRulePrompt {
 
 export function ExpensesPage() {
   const {
+    accounts,
+    snapshots,
+    loadingData,
     baseCurrency,
     fx,
     pkoStatus,
+    pkoTransactions: transactions,
+    setPkoTransactions: setTransactions,
     refreshPkoStatus,
     privacyBlur,
     pushToast,
@@ -129,9 +133,8 @@ export function ExpensesPage() {
 
   const [searchParams, setSearchParams] = useSearchParams();
 
-  const [transactions, setTransactions] = useState<PkoTransaction[]>([]);
   const [rules, setRules] = useState<PkoCategoryRule[]>([]);
-  const [loadingTx, setLoadingTx] = useState(true);
+  const [loadingTx, setLoadingTx] = useState(() => transactions.length === 0);
   const [syncingDays, setSyncingDays] = useState<number | null>(null);
   const [startingAuth, setStartingAuth] = useState(false);
 
@@ -147,9 +150,13 @@ export function ExpensesPage() {
   const [customTo, setCustomTo] = useState<string | null>(todayWarsaw);
   const [displayInBase, setDisplayInBase] = useState(false);
 
+  // Focus month for Burn Curve & Spend Calendar Heatmap when timelineMode !== 'month'
+  const [focusMonthOverride, setFocusMonthOverride] = useState<string | null>(null);
+
   // View Switcher & Ledger filters
   const [ledgerView, setLedgerView] = useState<LedgerViewMode>('list');
   const [searchQuery, setSearchQuery] = useState('');
+  const [selectedDateFilter, setSelectedDateFilter] = useState<string | null>(null);
   const [categoryFilter, setCategoryFilter] = useState<'ALL' | ExpenseCategory>('ALL');
   const [modeFilter, setModeFilter] = useState<LedgerModeFilter>('all');
   const [expandedTxId, setExpandedTxId] = useState<string | null>(null);
@@ -208,7 +215,7 @@ export function ExpensesPage() {
     } finally {
       setLoadingTx(false);
     }
-  }, [pushToast, refreshPkoStatus]);
+  }, [pushToast, refreshPkoStatus, setTransactions]);
 
   useEffect(() => {
     void loadTransactionsAndRules();
@@ -244,7 +251,7 @@ export function ExpensesPage() {
       }
     }, 2500);
     return () => clearInterval(timer);
-  }, [pkoStatus?.syncInProgress, refreshPkoStatus]);
+  }, [pkoStatus?.syncInProgress, refreshPkoStatus, setTransactions]);
 
   // Global counts for the Re-Analyze Modal (across entire synced history)
   const ledgerGlobalAuditCounts = useMemo(() => {
@@ -295,22 +302,12 @@ export function ExpensesPage() {
 
   const handleSelectTimelineMode = (nextMode: ExpenseTimelineMode) => {
     setTimelineMode(nextMode);
+    setSelectedDateFilter(null);
+    setFocusMonthOverride(null);
     if (nextMode === 'month' || nextMode === 'quarter' || nextMode === 'year') {
       setChartGranularity(nextMode);
     }
   };
-
-  const timelineChartData = useMemo(() => {
-    const rawBuckets = computeExpenseTimelineBuckets(transactions, chartGranularity);
-    return rawBuckets.map((b) => ({
-      ...b,
-      spendingDisplay: Number(Math.max(0, toDisplayAmount(b.realNetSpending)).toFixed(2)),
-      realNetSpendingDisplay: Number(toDisplayAmount(b.realNetSpending).toFixed(2)),
-      incomeDisplay: Number(toDisplayAmount(b.realIncome).toFixed(2)),
-      netCashflowDisplay: Number(toDisplayAmount(b.netCashflow).toFixed(2)),
-      offsetDisplay: Number(toDisplayAmount(b.offsetTotal).toFixed(2)),
-    }));
-  }, [chartGranularity, toDisplayAmount, transactions]);
 
   const periodTransactions = useMemo(
     () =>
@@ -321,6 +318,109 @@ export function ExpensesPage() {
       ),
     [periodWindow.dateFrom, periodWindow.dateTo, transactions]
   );
+
+  // Handle global Cmd/Ctrl+K merchant deep-link (?q=<merchant>)
+  useEffect(() => {
+    const qParam = searchParams.get('q');
+    if (!qParam) return;
+
+    setSearchQuery(qParam);
+    setLedgerView('list');
+    setCategoryFilter('ALL');
+    setModeFilter('all');
+    setSelectedDateFilter(null);
+
+    if (loadingTx && transactions.length === 0) return;
+
+    const qLower = qParam.trim().toLowerCase();
+    const matchesTx = (tx: PkoTransaction) =>
+      tx.merchantName.toLowerCase().includes(qLower) ||
+      tx.rawRemittance.toLowerCase().includes(qLower) ||
+      Boolean(tx.rawCounterparty && tx.rawCounterparty.toLowerCase().includes(qLower)) ||
+      Boolean(tx.userNote && tx.userNote.toLowerCase().includes(qLower));
+
+    if (
+      qLower &&
+      !periodTransactions.some(matchesTx) &&
+      transactions.some(matchesTx)
+    ) {
+      setTimelineMode('all');
+    }
+
+    const cleaned = new URLSearchParams(searchParams);
+    cleaned.delete('q');
+    setSearchParams(cleaned, { replace: true });
+  }, [loadingTx, periodTransactions, searchParams, setSearchParams, transactions]);
+
+  // Resolved month for Monthly Burn Curve & Daily Spend Calendar Heatmap
+  const focusMonthKey = useMemo(() => {
+    if (timelineMode === 'month' && periodWindow.activeKey) {
+      return periodWindow.activeKey;
+    }
+    if (
+      focusMonthOverride &&
+      availablePeriods.months.some((m) => m.key === focusMonthOverride)
+    ) {
+      return focusMonthOverride;
+    }
+    if (periodTransactions.length > 0) {
+      let maxDate = periodTransactions[0].bookingDate;
+      for (const tx of periodTransactions) {
+        if (tx.bookingDate > maxDate) maxDate = tx.bookingDate;
+      }
+      return maxDate.slice(0, 7);
+    }
+    return (
+      availablePeriods.months[availablePeriods.months.length - 1]?.key ??
+      todayWarsaw.slice(0, 7)
+    );
+  }, [
+    availablePeriods.months,
+    focusMonthOverride,
+    periodTransactions,
+    periodWindow.activeKey,
+    timelineMode,
+    todayWarsaw,
+  ]);
+
+  const handleSelectFocusMonth = useCallback(
+    (nextMonthKey: string) => {
+      setSelectedDateFilter(null);
+      if (timelineMode === 'month') {
+        setSelectedMonthKey(nextMonthKey);
+      } else {
+        setFocusMonthOverride(nextMonthKey);
+      }
+    },
+    [timelineMode]
+  );
+
+  const handleSelectCalendarDay = useCallback(
+    (date: string | null) => {
+      setSelectedDateFilter(date);
+      if (date) {
+        const outsideWindow =
+          Boolean(periodWindow.dateFrom && date < periodWindow.dateFrom) ||
+          Boolean(periodWindow.dateTo && date > periodWindow.dateTo);
+        if (outsideWindow) {
+          setTimelineMode('month');
+          setSelectedMonthKey(date.slice(0, 7));
+        }
+        setLedgerView('list');
+      }
+    },
+    [periodWindow.dateFrom, periodWindow.dateTo]
+  );
+
+  useEffect(() => {
+    if (!selectedDateFilter) return;
+    const outside =
+      Boolean(periodWindow.dateFrom && selectedDateFilter < periodWindow.dateFrom) ||
+      Boolean(periodWindow.dateTo && selectedDateFilter > periodWindow.dateTo);
+    if (outside) {
+      setSelectedDateFilter(null);
+    }
+  }, [periodWindow.dateFrom, periodWindow.dateTo, selectedDateFilter]);
 
   const prevPeriodTransactions = useMemo(() => {
     if (!periodWindow.prevDateFrom || !periodWindow.prevDateTo) return null;
@@ -402,6 +502,10 @@ export function ExpensesPage() {
     const q = searchQuery.trim().toLowerCase();
 
     return periodTransactions.filter((tx) => {
+      if (selectedDateFilter && tx.bookingDate !== selectedDateFilter) {
+        return false;
+      }
+
       if (categoryFilter !== 'ALL' && tx.category !== categoryFilter) {
         return false;
       }
@@ -438,7 +542,7 @@ export function ExpensesPage() {
 
       return true;
     });
-  }, [categoryFilter, modeFilter, periodTransactions, searchQuery]);
+  }, [categoryFilter, modeFilter, periodTransactions, searchQuery, selectedDateFilter]);
 
   // Grouped merchants for Group by Merchant view
   const merchantGroups = useMemo(
@@ -815,13 +919,13 @@ export function ExpensesPage() {
             variant="secondary"
             disabled={transactions.length === 0 || reanalyzing}
             onClick={() => setReanalyzeModalOpen(true)}
-            title="Re-clean Polish merchants and re-run Rules + Gemini AI on unverified rows"
+            title="Re-clean Polish merchants and re-run Rules + OSM/PKD + Gemini AI on unverified rows"
           >
             <Sparkles className="w-4 h-4 text-[var(--accent-primary)]" />
             <span>
               Re-Analyze AI
-              {ledgerGlobalAuditCounts.unverified > 0
-                ? ` (${ledgerGlobalAuditCounts.unverified})`
+              {ledgerGlobalAuditCounts.onlyOther > 0
+                ? ` (${ledgerGlobalAuditCounts.onlyOther} Other)`
                 : ''}
             </span>
           </Button>
@@ -1301,7 +1405,11 @@ export function ExpensesPage() {
         {/* KPI 1: Real Net Spending */}
         <Card
           className="p-4 flex flex-col justify-between space-y-2"
-          title={`Gross Spending: ${formatMoney(toDisplayAmount(kpisPln.grossSpending), displayCurrency)} − Refunds & Bill Splits: ${formatMoney(toDisplayAmount(kpisPln.offsetTotal), displayCurrency)}`}
+          title={
+            privacyBlur
+              ? 'Real Net Spending = Gross Spending − Refunds & Bill Splits'
+              : `Gross Spending: ${formatMoney(toDisplayAmount(kpisPln.grossSpending), displayCurrency)} − Refunds & Bill Splits: ${formatMoney(toDisplayAmount(kpisPln.offsetTotal), displayCurrency)}`
+          }
         >
           <div className="flex items-center justify-between text-xs text-[var(--text-secondary)]">
             <span>Real Net Spending ({periodWindow.activeLabel})</span>
@@ -1420,201 +1528,74 @@ export function ExpensesPage() {
         </Card>
       </div>
 
-      {/* 3.5 Interactive Cashflow Timeline (Per Month / Per Quarter / Per Year — Only Periods With Data) */}
-      {timelineChartData.length > 0 && (
-        <Card className="p-5 space-y-4">
-          <div className="flex flex-wrap items-center justify-between gap-3">
-            <div>
-              <h2 className="text-sm font-semibold">Cashflow Timeline</h2>
-              <p className="text-xs text-[var(--text-secondary)] mt-0.5">
-                Only periods with synced data · Click any {chartGranularity} bar to inspect it
-              </p>
+      {/* 3.5 Advanced Spending Intelligence: Burn Curve, Daily Spend Calendar Heatmap & Cashflow/Category Stacked Trend */}
+      {(loadingTx || loadingData) && transactions.length === 0 ? (
+        <div className="space-y-5 animate-pulse">
+          <div className="grid grid-cols-1 xl:grid-cols-12 gap-5">
+            <Card className="p-5 xl:col-span-7 h-[310px] bg-[var(--bg-surface)]" />
+            <Card className="p-5 xl:col-span-5 h-[310px] bg-[var(--bg-surface)]" />
+          </div>
+          <Card className="p-5 h-[280px] bg-[var(--bg-surface)]" />
+        </div>
+      ) : transactions.length > 0 ? (
+        <>
+          <div className="grid grid-cols-1 xl:grid-cols-12 gap-5">
+            <div className="xl:col-span-7">
+              <BurnCurveCard
+                allTransactions={transactions}
+                availableMonths={availablePeriods.months}
+                targetMonthKey={focusMonthKey}
+                onSelectMonthKey={handleSelectFocusMonth}
+                showMonthPicker={timelineMode !== 'month'}
+                todayStr={todayWarsaw}
+                displayCurrency={displayCurrency}
+                toDisplayAmount={toDisplayAmount}
+              />
             </div>
 
-            <div className="flex flex-wrap items-center gap-3">
-              <div className="hidden sm:flex items-center gap-3 text-[11px] text-[var(--text-secondary)]">
-                <span className="inline-flex items-center gap-1.5">
-                  <span className="w-2.5 h-2.5 rounded-xs bg-[#10b981]" />
-                  Real Income
-                </span>
-                <span className="inline-flex items-center gap-1.5">
-                  <span className="w-2.5 h-2.5 rounded-xs bg-[#f97316]" />
-                  Real Net Spending
-                </span>
-              </div>
-
-              <div className="inline-flex items-center gap-1 p-0.5 rounded-lg bg-[var(--bg-elevated)] border border-[var(--border-subtle)] text-xs">
-                {(
-                  [
-                    { key: 'month', label: 'Per Month' },
-                    { key: 'quarter', label: 'Per Quarter' },
-                    { key: 'year', label: 'Per Year' },
-                  ] as const
-                ).map((g) => (
-                  <button
-                    key={g.key}
-                    type="button"
-                    onClick={() => {
-                      setChartGranularity(g.key);
-                      setTimelineMode(g.key);
-                    }}
-                    className={cn(
-                      'px-2.5 py-1 rounded-md font-medium transition-colors cursor-pointer',
-                      chartGranularity === g.key
-                        ? 'bg-[var(--bg-surface)] text-[var(--text-primary)] shadow-xs'
-                        : 'text-[var(--text-muted)] hover:text-[var(--text-primary)]'
-                    )}
-                  >
-                    {g.label}
-                  </button>
-                ))}
-              </div>
+            <div className="xl:col-span-5">
+              <SpendCalendarHeatmap
+                allTransactions={transactions}
+                availableMonths={availablePeriods.months}
+                monthKey={focusMonthKey}
+                onSelectMonthKey={handleSelectFocusMonth}
+                selectedDateFilter={selectedDateFilter}
+                onSelectDateFilter={handleSelectCalendarDay}
+                todayStr={todayWarsaw}
+                displayCurrency={displayCurrency}
+                toDisplayAmount={toDisplayAmount}
+              />
             </div>
           </div>
 
-          <div className="h-[205px]">
-            <ResponsiveContainer width="100%" height="100%">
-              <BarChart
-                data={timelineChartData}
-                margin={{ top: 6, right: 8, left: 0, bottom: 0 }}
-                onClick={(state) => {
-                  const idx = state?.activeTooltipIndex;
-                  if (typeof idx === 'number' && timelineChartData[idx]) {
-                    const clickedKey = timelineChartData[idx].key;
-                    setTimelineMode(chartGranularity);
-                    if (chartGranularity === 'month') setSelectedMonthKey(clickedKey);
-                    else if (chartGranularity === 'quarter')
-                      setSelectedQuarterKey(clickedKey);
-                    else setSelectedYearKey(clickedKey);
-                  }
-                }}
-                className="cursor-pointer"
-              >
-                <CartesianGrid
-                  strokeDasharray="3 3"
-                  vertical={false}
-                  stroke="var(--border-subtle)"
-                />
-                <XAxis
-                  dataKey="shortLabel"
-                  tick={{ fontSize: 11, fill: 'var(--text-muted)' }}
-                  axisLine={false}
-                  tickLine={false}
-                />
-                <YAxis
-                  width={68}
-                  tick={{ fontSize: 11, fill: 'var(--text-muted)' }}
-                  axisLine={false}
-                  tickLine={false}
-                  tickFormatter={(val: number) =>
-                    privacyBlur
-                      ? '•••'
-                      : formatMoney(val, displayCurrency, { compact: true })
-                  }
-                />
-                <Tooltip
-                  cursor={{ fill: 'var(--bg-elevated)', opacity: 0.45 }}
-                  content={({ active, payload }) => {
-                    if (!active || !payload || payload.length === 0) return null;
-                    const bucket = payload[0]?.payload as
-                      | (typeof timelineChartData)[number]
-                      | undefined;
-                    if (!bucket) return null;
-                    const fmt = (n: number, signed = false) =>
-                      privacyBlur
-                        ? '•••'
-                        : formatMoney(n, displayCurrency, { signed });
-
-                    return (
-                      <div className="wp-card p-3 text-xs space-y-1.5 shadow-lg border border-[var(--border-strong)] tabular-nums">
-                        <div className="font-semibold text-[var(--text-primary)] flex items-center justify-between gap-4">
-                          <span>{bucket.label}</span>
-                          <span className="text-[11px] text-[var(--text-muted)] font-normal">
-                            {bucket.txCount} tx
-                          </span>
-                        </div>
-                        <div className="flex items-center justify-between gap-4">
-                          <span className="text-[var(--text-secondary)]">Real Income:</span>
-                          <span className="font-semibold text-[var(--positive)]">
-                            {fmt(bucket.incomeDisplay)}
-                          </span>
-                        </div>
-                        <div className="flex items-center justify-between gap-4">
-                          <span className="text-[var(--text-secondary)]">
-                            Real Net Spending:
-                          </span>
-                          <span className="font-semibold text-[#f97316]">
-                            {fmt(bucket.realNetSpendingDisplay)}
-                          </span>
-                        </div>
-                        {bucket.offsetDisplay > 0 && (
-                          <div className="flex items-center justify-between gap-4 text-[11px] text-[var(--fx-accent)]">
-                            <span>Refunds &amp; Splits deducted:</span>
-                            <span>−{fmt(bucket.offsetDisplay)}</span>
-                          </div>
-                        )}
-                        <div className="pt-1 border-t border-[var(--border-subtle)] flex items-center justify-between gap-4">
-                          <span className="text-[var(--text-secondary)]">Net Cashflow:</span>
-                          <span
-                            className={cn(
-                              'font-bold',
-                              bucket.netCashflowDisplay >= 0
-                                ? 'text-[var(--positive)]'
-                                : 'text-[var(--negative)]'
-                            )}
-                          >
-                            {fmt(bucket.netCashflowDisplay, true)}
-                          </span>
-                        </div>
-                      </div>
-                    );
-                  }}
-                />
-                <Bar
-                  dataKey="incomeDisplay"
-                  name="Real Income"
-                  radius={[4, 4, 0, 0]}
-                  maxBarSize={32}
-                  isAnimationActive={false}
-                >
-                  {timelineChartData.map((entry) => {
-                    const isFocused =
-                      timelineMode !== chartGranularity ||
-                      periodWindow.activeKey === entry.key;
-                    return (
-                      <Cell
-                        key={`inc-${entry.key}`}
-                        fill="#10b981"
-                        fillOpacity={isFocused ? 0.95 : 0.35}
-                      />
-                    );
-                  })}
-                </Bar>
-                <Bar
-                  dataKey="spendingDisplay"
-                  name="Real Net Spending"
-                  radius={[4, 4, 0, 0]}
-                  maxBarSize={32}
-                  isAnimationActive={false}
-                >
-                  {timelineChartData.map((entry) => {
-                    const isFocused =
-                      timelineMode !== chartGranularity ||
-                      periodWindow.activeKey === entry.key;
-                    return (
-                      <Cell
-                        key={`sp-${entry.key}`}
-                        fill="#f97316"
-                        fillOpacity={isFocused ? 0.95 : 0.35}
-                      />
-                    );
-                  })}
-                </Bar>
-              </BarChart>
-            </ResponsiveContainer>
-          </div>
-        </Card>
-      )}
+          <CashflowAndStackedCard
+            allTransactions={transactions}
+            periodTransactions={periodTransactions}
+            dateFrom={periodWindow.dateFrom}
+            dateTo={periodWindow.dateTo}
+            timelineMode={timelineMode}
+            activePeriodKey={periodWindow.activeKey}
+            chartGranularity={chartGranularity}
+            onSelectTimelineBucket={(gran, bucketKey) => {
+              setSelectedDateFilter(null);
+              setFocusMonthOverride(null);
+              setChartGranularity(gran);
+              setTimelineMode(gran);
+              if (gran === 'month') setSelectedMonthKey(bucketKey);
+              else if (gran === 'quarter') setSelectedQuarterKey(bucketKey);
+              else setSelectedYearKey(bucketKey);
+            }}
+            onSelectDayFilter={(date) =>
+              handleSelectCalendarDay(selectedDateFilter === date ? null : date)
+            }
+            onSelectCategoryFilter={(cat) =>
+              setCategoryFilter((curr) => (curr === cat ? 'ALL' : cat))
+            }
+            displayCurrency={displayCurrency}
+            toDisplayAmount={toDisplayAmount}
+          />
+        </>
+      ) : null}
 
       {/* 4. Category Breakdown Donut + Ranked Click-to-Filter Bars */}
       {categoryBreakdownPln.length > 0 && (
@@ -1742,6 +1723,36 @@ export function ExpensesPage() {
           </div>
         </Card>
       )}
+
+      {/* 4.5 Recurring & Subscriptions Detector + Top Merchants */}
+      {transactions.length > 0 && (
+        <RecurringAndMerchantsPanel
+          allTransactions={transactions}
+          periodTransactions={periodTransactions}
+          todayStr={todayWarsaw}
+          displayCurrency={displayCurrency}
+          toDisplayAmount={toDisplayAmount}
+          activeSearchQuery={searchQuery}
+          onFilterByMerchant={(merchantName) => {
+            setSearchQuery((curr) =>
+              curr.trim().toLowerCase() === merchantName.trim().toLowerCase()
+                ? ''
+                : merchantName
+            );
+            setLedgerView('list');
+          }}
+        />
+      )}
+
+      {/* 4.8 Wealth ↔ Spending Reconciliation Bridge (Read-Only Cross-Wealth Intelligence) */}
+      <WealthSpendingBridgeCard
+        snapshots={snapshots}
+        accounts={accounts}
+        pkoTransactions={transactions}
+        baseCurrency={baseCurrency}
+        latestRates={fx.rates}
+        controlledMonthKey={focusMonthKey}
+      />
 
       {/* 1-Click "Always apply to [merchant]" Rule Prompt Banner */}
       {rulePrompt && (
@@ -1899,6 +1910,18 @@ export function ExpensesPage() {
                     </button>
                   )}
                 </div>
+
+                {selectedDateFilter && (
+                  <Button
+                    size="sm"
+                    variant="secondary"
+                    onClick={() => setSelectedDateFilter(null)}
+                    title="Clear calendar day filter"
+                  >
+                    <span className="font-mono-num">Day: {selectedDateFilter}</span>
+                    <X className="w-3.5 h-3.5" />
+                  </Button>
+                )}
 
                 {/* Category Selector */}
                 <select

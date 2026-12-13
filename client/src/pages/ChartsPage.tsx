@@ -1,4 +1,5 @@
-import React, { useMemo, useState } from 'react';
+import React, { useEffect, useMemo, useState } from 'react';
+import { Link, useSearchParams } from 'react-router-dom';
 import {
   Area,
   AreaChart,
@@ -17,7 +18,14 @@ import {
   XAxis,
   YAxis,
 } from 'recharts';
-import { Calendar, MessageSquareText, Sparkles, TrendingUp } from 'lucide-react';
+import {
+  Calendar,
+  Gauge,
+  MessageSquareText,
+  Sparkles,
+  TrendingUp,
+  X,
+} from 'lucide-react';
 import {
   buildMonthlyVelocitySeries,
   buildTimelineSeries,
@@ -26,12 +34,13 @@ import {
   type TimelineChartPoint,
   type TimeRangeKey,
 } from '@shared/analytics';
-import { formatDisplayDate, utcNoonMsToDate } from '@shared/dates';
+import { formatDisplayDate, getTodayInTimeZone, utcNoonMsToDate } from '@shared/dates';
 import {
   computeSnapshotValuation,
   convertCurrency,
   formatMoney,
 } from '@shared/fx';
+import { computeLiquidRunway } from '@shared/spendingIntelligence';
 import { Badge, Card, MoneyValue, Switch } from '../components/ui/primitives';
 import { useWealth } from '../context/WealthContext';
 import { cn } from '../lib/utils';
@@ -46,7 +55,16 @@ const CURRENCY_COLORS: Record<string, string> = {
 };
 
 export function ChartsPage() {
-  const { accounts, snapshots, milestones, baseCurrency, fx, privacyBlur } = useWealth();
+  const {
+    accounts,
+    snapshots,
+    milestones,
+    pkoTransactions,
+    baseCurrency,
+    fx,
+    privacyBlur,
+  } = useWealth();
+  const [searchParams, setSearchParams] = useSearchParams();
 
   const [range, setRange] = useState<TimeRangeKey>('ALL');
   const [zeroBaseline, setZeroBaseline] = useState(false);
@@ -59,6 +77,18 @@ export function ChartsPage() {
   });
   const [highlightedEventDate, setHighlightedEventDate] = useState<string | null>(null);
 
+  // Support global Cmd/Ctrl+K jump to a specific snapshot (?highlight=YYYY-MM-DD)
+  useEffect(() => {
+    const highlightParam = searchParams.get('highlight');
+    if (!highlightParam) return;
+    setRange('ALL');
+    setHighlightedEventDate(highlightParam);
+    const cleaned = new URLSearchParams(searchParams);
+    cleaned.delete('highlight');
+    setSearchParams(cleaned, { replace: true });
+  }, [searchParams, setSearchParams]);
+
+  const todayWarsaw = useMemo(() => getTodayInTimeZone('Europe/Warsaw'), []);
   const sortedSnapshots = useMemo(() => sortSnapshotsAsc(snapshots), [snapshots]);
   const latestSnapshot = sortedSnapshots[sortedSnapshots.length - 1] ?? null;
 
@@ -85,9 +115,15 @@ export function ChartsPage() {
     [timelineData]
   );
 
-  const activeEvent = useMemo(
-    () => timelineEvents.find((e) => e.date === highlightedEventDate) ?? null,
-    [highlightedEventDate, timelineEvents]
+  const highlightedPoint = useMemo(
+    () =>
+      timelineData.find(
+        (pt): pt is TimelineChartPoint & { netWorth: number } =>
+          !pt.isForecast &&
+          pt.date === highlightedEventDate &&
+          typeof pt.netWorth === 'number'
+      ) ?? null,
+    [highlightedEventDate, timelineData]
   );
 
   // Next active milestone target converted to baseCurrency
@@ -153,6 +189,18 @@ export function ChartsPage() {
         ? computeSnapshotValuation(latestSnapshot, accounts, baseCurrency, fx.rates)
         : null,
     [accounts, baseCurrency, fx.rates, latestSnapshot]
+  );
+
+  const liquidRunway = useMemo(
+    () =>
+      computeLiquidRunway({
+        liquidPillarBase: latestValuation?.pillars.liquid ?? 0,
+        baseCurrency,
+        latestRates: fx.rates,
+        pkoTransactions,
+        todayStr: todayWarsaw,
+      }),
+    [baseCurrency, fx.rates, latestValuation?.pillars.liquid, pkoTransactions, todayWarsaw]
   );
 
   const pillarDonutData = useMemo(() => {
@@ -254,6 +302,79 @@ export function ChartsPage() {
           ))}
         </div>
       </div>
+
+      {/* Cross-Wealth Liquid Runway KPI Strip (Read-Only PKO Burn Bridge) */}
+      {pkoTransactions.length > 0 && (
+        <Card
+          className="p-4 flex flex-wrap items-center justify-between gap-4"
+          title={
+            liquidRunway.hasEnoughHistory && !privacyBlur
+              ? `Liquid Pillar (${formatMoney(liquidRunway.liquidPillarBase, baseCurrency)}) ÷ Trailing ${liquidRunway.windowDays}d Avg Monthly Burn (${formatMoney(liquidRunway.avgMonthlyBurnBase ?? 0, baseCurrency)}/mo)`
+              : 'Liquid Runway = Liquid Pillar Total ÷ Trailing Avg Monthly Real Net Spending'
+          }
+        >
+          <div className="flex items-center gap-3">
+            <div className="w-9 h-9 rounded-xl bg-sky-500/12 border border-sky-500/25 flex items-center justify-center shrink-0">
+              <Gauge className="w-4.5 h-4.5 text-sky-400" />
+            </div>
+            <div>
+              <div className="flex flex-wrap items-center gap-2">
+                <span className="text-xs font-semibold text-[var(--text-primary)]">
+                  Liquid Runway
+                </span>
+                {liquidRunway.hasEnoughHistory ? (
+                  <Badge tone="sky">
+                    {liquidRunway.isInfiniteRunway
+                      ? '∞ mo runway'
+                      : `${(liquidRunway.runwayMonths ?? 0).toFixed(1)} mo runway`}
+                  </Badge>
+                ) : (
+                  <Badge tone="neutral">
+                    Need 30d+ PKO history ({liquidRunway.historySpanDays}d synced)
+                  </Badge>
+                )}
+              </div>
+              <p className="text-[11px] text-[var(--text-muted)] mt-0.5">
+                Liquid Pillar ÷ Trailing {liquidRunway.hasEnoughHistory ? `${liquidRunway.windowDays}d` : '90d'} Avg Monthly Real Net Spending
+              </p>
+            </div>
+          </div>
+
+          {liquidRunway.hasEnoughHistory && (
+            <div className="flex flex-wrap items-center gap-5 text-xs tabular-nums">
+              <div>
+                <div className="text-[10px] uppercase tracking-wider text-[var(--text-muted)]">
+                  Liquid Pillar
+                </div>
+                <div className="font-semibold text-[var(--text-primary)]">
+                  <MoneyValue
+                    amount={liquidRunway.liquidPillarBase}
+                    currency={baseCurrency}
+                  />
+                </div>
+              </div>
+              <div>
+                <div className="text-[10px] uppercase tracking-wider text-[var(--text-muted)]">
+                  Avg Monthly Burn
+                </div>
+                <div className="font-semibold text-[#f97316]">
+                  <MoneyValue
+                    amount={liquidRunway.avgMonthlyBurnBase ?? 0}
+                    currency={baseCurrency}
+                  />
+                  <span className="text-[var(--text-muted)] font-normal">/mo</span>
+                </div>
+              </div>
+              <Link
+                to="/expenses"
+                className="text-xs font-medium text-[var(--accent-primary)] hover:underline"
+              >
+                Inspect burn →
+              </Link>
+            </div>
+          )}
+        </Card>
+      )}
 
       {/* 1. Net Worth Trend (AreaChart with UTC Noon time axis) */}
       <Card className="p-5 space-y-4">
@@ -477,10 +598,10 @@ export function ChartsPage() {
                 />
               )}
 
-              {activeEvent && (
+              {highlightedPoint && (
                 <ReferenceDot
-                  x={activeEvent.epochMs}
-                  y={activeEvent.netWorth}
+                  x={highlightedPoint.epochMs}
+                  y={highlightedPoint.netWorth}
                   r={6}
                   fill="#10b981"
                   stroke="#ffffff"
@@ -491,52 +612,73 @@ export function ChartsPage() {
           </ResponsiveContainer>
         </div>
 
-        {/* Event Timeline Strip Below Chart (unclipped note chips!) */}
-        {timelineEvents.length > 0 && (
+        {/* Event Timeline Strip Below Chart (unclipped note chips + Cmd+K highlighted snapshot!) */}
+        {(timelineEvents.length > 0 || highlightedPoint) && (
           <div className="pt-3 border-t border-[var(--border-subtle)] space-y-2.5">
-            <div className="flex items-center gap-1.5 text-[11px] font-medium text-[var(--text-secondary)]">
-              <MessageSquareText className="w-3.5 h-3.5 text-[var(--accent-primary)]" />
-              <span>Annotated Snapshot Events ({timelineEvents.length})</span>
-            </div>
+            {timelineEvents.length > 0 && (
+              <>
+                <div className="flex items-center gap-1.5 text-[11px] font-medium text-[var(--text-secondary)]">
+                  <MessageSquareText className="w-3.5 h-3.5 text-[var(--accent-primary)]" />
+                  <span>Annotated Snapshot Events ({timelineEvents.length})</span>
+                </div>
 
-            <div className="flex flex-wrap gap-1.5">
-              {timelineEvents.map((ev) => {
-                const isSelected = highlightedEventDate === ev.date;
-                return (
-                  <button
-                    key={ev.date}
-                    type="button"
-                    onMouseEnter={() => setHighlightedEventDate(ev.date)}
-                    onClick={() =>
-                      setHighlightedEventDate((curr) => (curr === ev.date ? null : ev.date))
-                    }
-                    className={cn(
-                      'inline-flex items-center gap-1.5 px-2.5 py-1 rounded-lg text-xs border transition-colors cursor-pointer max-w-[260px]',
-                      isSelected
-                        ? 'bg-[var(--accent-primary-soft)] text-[var(--accent-primary)] border-transparent font-medium'
-                        : 'bg-[var(--bg-elevated)] text-[var(--text-secondary)] hover:text-[var(--text-primary)] border-[var(--border-subtle)]'
-                    )}
-                  >
-                    <Calendar className="w-3 h-3 shrink-0" />
-                    <span className="font-mono-num text-[11px] shrink-0">
-                      {formatDisplayDate(ev.date, 'short')}
-                    </span>
-                    <span className="truncate">{ev.note}</span>
-                  </button>
-                );
-              })}
-            </div>
+                <div className="flex flex-wrap gap-1.5">
+                  {timelineEvents.map((ev) => {
+                    const isSelected = highlightedEventDate === ev.date;
+                    return (
+                      <button
+                        key={ev.date}
+                        type="button"
+                        onMouseEnter={() => setHighlightedEventDate(ev.date)}
+                        onClick={() =>
+                          setHighlightedEventDate((curr) =>
+                            curr === ev.date ? null : ev.date
+                          )
+                        }
+                        className={cn(
+                          'inline-flex items-center gap-1.5 px-2.5 py-1 rounded-lg text-xs border transition-colors cursor-pointer max-w-[260px]',
+                          isSelected
+                            ? 'bg-[var(--accent-primary-soft)] text-[var(--accent-primary)] border-transparent font-medium'
+                            : 'bg-[var(--bg-elevated)] text-[var(--text-secondary)] hover:text-[var(--text-primary)] border-[var(--border-subtle)]'
+                        )}
+                      >
+                        <Calendar className="w-3 h-3 shrink-0" />
+                        <span className="font-mono-num text-[11px] shrink-0">
+                          {formatDisplayDate(ev.date, 'short')}
+                        </span>
+                        <span className="truncate">{ev.note}</span>
+                      </button>
+                    );
+                  })}
+                </div>
+              </>
+            )}
 
-            {activeEvent && (
+            {highlightedPoint && (
               <div className="wp-panel px-3.5 py-2.5 flex flex-wrap items-center justify-between gap-2 text-xs">
                 <div>
                   <span className="font-semibold text-[var(--text-primary)] mr-2">
-                    {formatDisplayDate(activeEvent.date)}:
+                    {formatDisplayDate(highlightedPoint.date)}:
                   </span>
-                  <span className="text-[var(--text-secondary)]">{activeEvent.note}</span>
+                  <span className="text-[var(--text-secondary)]">
+                    {highlightedPoint.note || 'Highlighted snapshot'}
+                  </span>
                 </div>
-                <div className="font-mono-num font-semibold text-[var(--accent-primary)]">
-                  <MoneyValue amount={activeEvent.netWorth} currency={baseCurrency} />
+                <div className="flex items-center gap-2.5">
+                  <span className="font-mono-num font-semibold text-[var(--accent-primary)]">
+                    <MoneyValue
+                      amount={highlightedPoint.netWorth}
+                      currency={baseCurrency}
+                    />
+                  </span>
+                  <button
+                    type="button"
+                    onClick={() => setHighlightedEventDate(null)}
+                    aria-label="Clear highlighted snapshot"
+                    className="p-0.5 text-[var(--text-muted)] hover:text-[var(--text-primary)] cursor-pointer"
+                  >
+                    <X className="w-3.5 h-3.5" />
+                  </button>
                 </div>
               </div>
             )}

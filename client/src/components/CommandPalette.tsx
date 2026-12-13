@@ -2,6 +2,7 @@ import React, { useEffect, useMemo, useRef, useState } from 'react';
 import { useNavigate } from 'react-router-dom';
 import {
   BarChart3,
+  Calendar,
   Coins,
   Download,
   Eye,
@@ -15,19 +16,33 @@ import {
   Receipt,
   Search,
   Settings,
+  Store,
   Sun,
   Target,
 } from 'lucide-react';
+import { formatMoney } from '@shared/fx';
 import { useWealth } from '../context/WealthContext';
 import { cn } from '../lib/utils';
 
 interface PaletteAction {
   id: string;
-  group: 'Navigation' | 'Quick Actions';
+  group:
+    | 'Navigation'
+    | 'Quick Actions'
+    | 'Merchants (Expenses)'
+    | 'Snapshots (Timeline)';
   label: string;
+  subtitle?: string;
   shortcut?: string;
   icon: React.ComponentType<{ className?: string }>;
   run: () => void;
+}
+
+interface AggregatedPaletteMerchant {
+  merchantName: string;
+  category: string;
+  txCount: number;
+  totalAmountPln: number;
 }
 
 export function CommandPalette() {
@@ -40,6 +55,8 @@ export function CommandPalette() {
     cycleBaseCurrency,
     theme,
     toggleTheme,
+    pkoTransactions,
+    snapshots,
     logout,
   } = useWealth();
   const navigate = useNavigate();
@@ -166,16 +183,121 @@ export function CommandPalette() {
     ]
   );
 
-  const filtered = useMemo(() => {
-    const q = query.trim().toLowerCase();
+  // Pre-aggregate unique PKO merchants for instant search
+  const aggregatedMerchants = useMemo<AggregatedPaletteMerchant[]>(() => {
+    const map = new Map<string, AggregatedPaletteMerchant>();
+    for (const tx of pkoTransactions) {
+      const clean = tx.merchantName.trim();
+      if (!clean) continue;
+      const key = clean.toLowerCase();
+      const existing = map.get(key);
+      if (!existing) {
+        map.set(key, {
+          merchantName: clean,
+          category: tx.category,
+          txCount: 1,
+          totalAmountPln: tx.amount,
+        });
+      } else {
+        existing.txCount += 1;
+        existing.totalAmountPln += tx.amount;
+      }
+    }
+    return [...map.values()].sort(
+      (a, b) => b.txCount - a.txCount || b.totalAmountPln - a.totalAmountPln
+    );
+  }, [pkoTransactions]);
+
+  const sortedSnapshotsDesc = useMemo(
+    () => [...snapshots].sort((a, b) => b.date.localeCompare(a.date)),
+    [snapshots]
+  );
+
+  const filtered = useMemo<PaletteAction[]>(() => {
+    const rawTrimmed = query.trim();
+    const q = rawTrimmed.toLowerCase();
     if (!q) return actions;
-    return actions.filter(
+
+    const matchedStatic = actions.filter(
       (a) =>
         a.label.toLowerCase().includes(q) ||
         a.group.toLowerCase().includes(q) ||
         (a.shortcut && a.shortcut.toLowerCase() === q)
     );
-  }, [actions, query]);
+
+    const merchantItems: PaletteAction[] = [];
+    if (q.length >= 2) {
+      const matchedMerchants = aggregatedMerchants
+        .filter(
+          (m) =>
+            m.merchantName.toLowerCase().includes(q) ||
+            m.category.toLowerCase().includes(q)
+        )
+        .slice(0, 6);
+
+      for (const m of matchedMerchants) {
+        const amtText = privacyBlur
+          ? '•••'
+          : formatMoney(m.totalAmountPln, 'PLN', { compact: true });
+        merchantItems.push({
+          id: `merchant-${m.merchantName.toLowerCase()}`,
+          group: 'Merchants (Expenses)',
+          label: m.merchantName,
+          subtitle: `${m.txCount} tx · ${m.category} · ${amtText}`,
+          icon: Store,
+          run: () =>
+            navigate(`/expenses?q=${encodeURIComponent(m.merchantName)}`),
+        });
+      }
+
+      if (
+        pkoTransactions.length > 0 &&
+        !matchedMerchants.some((m) => m.merchantName.toLowerCase() === q)
+      ) {
+        merchantItems.push({
+          id: `merchant-query-raw`,
+          group: 'Merchants (Expenses)',
+          label: `Search Expenses ledger for "${rawTrimmed}"`,
+          subtitle: 'Jump to /expenses',
+          icon: Search,
+          run: () => navigate(`/expenses?q=${encodeURIComponent(rawTrimmed)}`),
+        });
+      }
+    }
+
+    const snapshotItems: PaletteAction[] = [];
+    if (q.length >= 2) {
+      const matchedSnapshots = sortedSnapshotsDesc
+        .filter(
+          (s) =>
+            (s.note && s.note.toLowerCase().includes(q)) ||
+            s.date.toLowerCase().includes(q)
+        )
+        .slice(0, 6);
+
+      for (const snap of matchedSnapshots) {
+        snapshotItems.push({
+          id: `snap-${snap.id}`,
+          group: 'Snapshots (Timeline)',
+          label: snap.note ? `${snap.date} — ${snap.note}` : `Snapshot ${snap.date}`,
+          subtitle: 'Highlight on Wealth Analytics',
+          icon: Calendar,
+          run: () =>
+            navigate(`/charts?highlight=${encodeURIComponent(snap.date)}`),
+        });
+      }
+    }
+
+    return [...matchedStatic, ...merchantItems, ...snapshotItems];
+  }, [
+    actions,
+    aggregatedMerchants,
+    navigate,
+    pkoTransactions.length,
+    privacyBlur,
+    query,
+    sortedSnapshotsDesc,
+  ]);
 
   useEffect(() => {
     setActiveIndex(0);
@@ -233,7 +355,7 @@ export function CommandPalette() {
             type="text"
             value={query}
             onChange={(e) => setQuery(e.target.value)}
-            placeholder="Type a command or jump to page..."
+            placeholder="Search commands, merchants (Biedronka, Uber), or snapshot notes..."
             className="w-full bg-transparent text-sm text-[var(--text-primary)] placeholder:text-[var(--text-muted)] focus:outline-none"
           />
           <kbd className="px-1.5 py-0.5 text-[10px] rounded bg-[var(--bg-elevated)] text-[var(--text-muted)] border border-[var(--border-subtle)]">
@@ -241,10 +363,10 @@ export function CommandPalette() {
           </kbd>
         </div>
 
-        <div className="max-h-[340px] overflow-y-auto p-2">
+        <div className="max-h-[380px] overflow-y-auto p-2">
           {filtered.length === 0 ? (
             <div className="py-8 text-center text-xs text-[var(--text-muted)]">
-              No matching commands found
+              No matching commands, merchants, or snapshots found
             </div>
           ) : (
             filtered.map((item, idx) => {
@@ -272,15 +394,19 @@ export function CommandPalette() {
                         : 'text-[var(--text-secondary)] hover:bg-[var(--bg-elevated)]'
                     )}
                   >
-                    <span className="flex items-center gap-2.5">
-                      <Icon className="w-4 h-4 text-[var(--text-muted)]" />
-                      <span>{item.label}</span>
+                    <span className="flex items-center gap-2.5 min-w-0">
+                      <Icon className="w-4 h-4 text-[var(--text-muted)] shrink-0" />
+                      <span className="truncate">{item.label}</span>
                     </span>
-                    {item.shortcut && (
-                      <kbd className="px-1.5 py-0.5 text-[11px] font-mono-num rounded bg-[var(--bg-surface)] text-[var(--text-secondary)] border border-[var(--border-subtle)]">
+                    {item.subtitle ? (
+                      <span className="text-[11px] text-[var(--text-muted)] tabular-nums shrink-0 max-w-[200px] truncate">
+                        {item.subtitle}
+                      </span>
+                    ) : item.shortcut ? (
+                      <kbd className="px-1.5 py-0.5 text-[11px] font-mono-num rounded bg-[var(--bg-surface)] text-[var(--text-secondary)] border border-[var(--border-subtle)] shrink-0">
                         {item.shortcut}
                       </kbd>
-                    )}
+                    ) : null}
                   </button>
                 </React.Fragment>
               );

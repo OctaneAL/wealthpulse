@@ -4,6 +4,7 @@ import {
   ArrowUpRight,
   Clock,
   Edit3,
+  Gauge,
   History,
   PlusCircle,
   Sparkles,
@@ -16,13 +17,16 @@ import {
   computeIntervalDelta,
   sortSnapshotsAsc,
 } from '@shared/analytics';
-import { formatDisplayDate } from '@shared/dates';
+import { formatDisplayDate, getTodayInTimeZone } from '@shared/dates';
 import {
   computeSnapshotValuation,
   convertCurrency,
+  formatMoney,
   getEffectiveFxRates,
 } from '@shared/fx';
+import { computeLiquidRunway } from '@shared/spendingIntelligence';
 import type { Pillar, Snapshot } from '@shared/schemas';
+import { WealthSpendingBridgeCard } from '../components/expenses/WealthSpendingBridgeCard';
 import {
   AttributionBadges,
   Badge,
@@ -41,8 +45,10 @@ export function OverviewPage() {
     snapshots,
     milestones,
     debts,
+    pkoTransactions,
     baseCurrency,
     fx,
+    privacyBlur,
     updateSnapshotNote,
     deleteSnapshot,
   } = useWealth();
@@ -53,6 +59,7 @@ export function OverviewPage() {
   const [noteDraft, setNoteDraft] = useState('');
   const [savingNote, setSavingNote] = useState(false);
 
+  const todayWarsaw = useMemo(() => getTodayInTimeZone('Europe/Warsaw'), []);
   const sortedSnapshots = useMemo(() => sortSnapshotsAsc(snapshots), [snapshots]);
   const latestSnapshot = sortedSnapshots[sortedSnapshots.length - 1] ?? null;
 
@@ -60,6 +67,18 @@ export function OverviewPage() {
     if (!latestSnapshot) return null;
     return computeSnapshotValuation(latestSnapshot, accounts, baseCurrency, fx.rates);
   }, [accounts, baseCurrency, fx.rates, latestSnapshot]);
+
+  const liquidRunway = useMemo(
+    () =>
+      computeLiquidRunway({
+        liquidPillarBase: latestValuation?.pillars.liquid ?? 0,
+        baseCurrency,
+        latestRates: fx.rates,
+        pkoTransactions,
+        todayStr: todayWarsaw,
+      }),
+    [baseCurrency, fx.rates, latestValuation?.pillars.liquid, pkoTransactions, todayWarsaw]
+  );
 
   const intervals = useMemo(
     () => [
@@ -240,6 +259,24 @@ export function OverviewPage() {
           </div>
 
           <div className="flex flex-wrap items-center gap-2 text-xs text-[var(--text-secondary)]">
+            {liquidRunway.hasEnoughHistory && (
+              <Link
+                to="/expenses"
+                title={
+                  privacyBlur
+                    ? 'Liquid Runway = Liquid Pillar ÷ Trailing Avg Monthly Burn'
+                    : `Liquid Runway: ${formatMoney(liquidRunway.liquidPillarBase, baseCurrency)} Liquid ÷ ${formatMoney(liquidRunway.avgMonthlyBurnBase ?? 0, baseCurrency)}/mo burn (${liquidRunway.windowDays}d PKO trailing window)`
+                }
+                className="px-2.5 py-1 rounded-lg bg-sky-500/12 text-sky-400 border border-sky-500/25 hover:border-sky-400/50 inline-flex items-center gap-1.5 font-medium tabular-nums transition-colors"
+              >
+                <Gauge className="w-3.5 h-3.5" />
+                <span>
+                  {liquidRunway.isInfiniteRunway
+                    ? '∞ mo runway'
+                    : `${(liquidRunway.runwayMonths ?? 0).toFixed(1)} mo runway`}
+                </span>
+              </Link>
+            )}
             {activeNetDebtsBase !== 0 && (
               <Link
                 to="/debts"
@@ -313,14 +350,30 @@ export function OverviewPage() {
                 key={p.label}
                 className="wp-panel px-3.5 py-2.5 flex items-center justify-between"
               >
-                <div className="flex items-center gap-2">
-                  <span
-                    className="w-2.5 h-2.5 rounded-full shrink-0"
-                    style={{ backgroundColor: p.color }}
-                  />
-                  <span className="text-xs font-medium text-[var(--text-secondary)]">
-                    {p.label}
-                  </span>
+                <div className="space-y-0.5">
+                  <div className="flex items-center gap-2">
+                    <span
+                      className="w-2.5 h-2.5 rounded-full shrink-0"
+                      style={{ backgroundColor: p.color }}
+                    />
+                    <span className="text-xs font-medium text-[var(--text-secondary)]">
+                      {p.label}
+                    </span>
+                  </div>
+                  {p.label === 'Liquid' && liquidRunway.hasEnoughHistory && (
+                    <div
+                      className="text-[11px] text-sky-400 font-medium tabular-nums pl-4.5"
+                      title={
+                        privacyBlur
+                          ? 'Liquid Pillar ÷ Trailing Avg Monthly Burn'
+                          : `${formatMoney(liquidRunway.liquidPillarBase, baseCurrency)} ÷ ${formatMoney(liquidRunway.avgMonthlyBurnBase ?? 0, baseCurrency)}/mo (${liquidRunway.windowDays}d avg)`
+                      }
+                    >
+                      {liquidRunway.isInfiniteRunway
+                        ? '∞ mo runway'
+                        : `${(liquidRunway.runwayMonths ?? 0).toFixed(1)} mo runway`}
+                    </div>
+                  )}
                 </div>
                 <div className="text-right">
                   <div className="text-xs font-semibold">
@@ -476,6 +529,16 @@ export function OverviewPage() {
           )}
         </Card>
       </div>
+
+      {/* Wealth ↔ Spending Reconciliation Bridge (Read-Only Cross-Wealth Intelligence) */}
+      <WealthSpendingBridgeCard
+        snapshots={sortedSnapshots}
+        accounts={accounts}
+        pkoTransactions={pkoTransactions}
+        baseCurrency={baseCurrency}
+        latestRates={fx.rates}
+        showExpensesLink
+      />
 
       {/* Current Account Balances + Recent Snapshots */}
       <div className="grid grid-cols-1 lg:grid-cols-3 gap-5">

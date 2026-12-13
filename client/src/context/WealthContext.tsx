@@ -18,6 +18,7 @@ import type {
   FxQuoteResponse,
   Milestone,
   PkoSyncStatusResponse,
+  PkoTransaction,
   Snapshot,
   UpdateAccountInput,
   UpdateDebtInput,
@@ -47,6 +48,7 @@ interface WealthContextValue {
   milestones: Milestone[];
   fx: FxQuoteResponse;
   pkoStatus: PkoSyncStatusResponse | null;
+  pkoTransactions: PkoTransaction[];
   privacyBlur: boolean;
   theme: ThemeMode;
   commandPaletteOpen: boolean;
@@ -56,6 +58,8 @@ interface WealthContextValue {
   logout: () => Promise<void>;
   refreshData: () => Promise<void>;
   refreshPkoStatus: () => Promise<PkoSyncStatusResponse | null>;
+  refreshPkoTransactions: () => Promise<PkoTransaction[]>;
+  setPkoTransactions: React.Dispatch<React.SetStateAction<PkoTransaction[]>>;
 
   setBaseCurrency: (currency: Currency) => Promise<void>;
   cycleBaseCurrency: () => Promise<void>;
@@ -107,6 +111,7 @@ export function WealthProvider({ children }: { children: React.ReactNode }) {
     fetchedAt: new Date().toISOString(),
   });
   const [pkoStatus, setPkoStatus] = useState<PkoSyncStatusResponse | null>(null);
+  const [pkoTransactions, setPkoTransactions] = useState<PkoTransaction[]>([]);
 
   const [privacyBlur, setPrivacyBlur] = useState<boolean>(() => {
     try {
@@ -157,10 +162,23 @@ export function WealthProvider({ children }: { children: React.ReactNode }) {
     [dismissToast]
   );
 
+  const refreshPkoTransactions = useCallback(async () => {
+    try {
+      const txs = await api.getPkoTransactions();
+      setPkoTransactions(txs);
+      return txs;
+    } catch {
+      return [];
+    }
+  }, []);
+
   const refreshData = useCallback(async () => {
     setLoadingData(true);
     try {
-      const payload = await api.bootstrap();
+      const [payload, txs] = await Promise.all([
+        api.bootstrap(),
+        api.getPkoTransactions().catch(() => [] as PkoTransaction[]),
+      ]);
       setSettings(payload.settings);
       setAccounts(payload.accounts);
       setSnapshots(payload.snapshots);
@@ -170,6 +188,7 @@ export function WealthProvider({ children }: { children: React.ReactNode }) {
       if (payload.pkoStatus) {
         setPkoStatus(payload.pkoStatus);
       }
+      setPkoTransactions(txs);
     } finally {
       setLoadingData(false);
     }
@@ -234,6 +253,7 @@ export function WealthProvider({ children }: { children: React.ReactNode }) {
     setSnapshots([]);
     setDebts([]);
     setMilestones([]);
+    setPkoTransactions([]);
   }, []);
 
   const baseCurrency: Currency = settings?.baseCurrency ?? 'PLN';
@@ -482,6 +502,7 @@ export function WealthProvider({ children }: { children: React.ReactNode }) {
       milestones,
       fx,
       pkoStatus,
+      pkoTransactions,
       privacyBlur,
       theme,
       commandPaletteOpen,
@@ -490,6 +511,8 @@ export function WealthProvider({ children }: { children: React.ReactNode }) {
       logout,
       refreshData,
       refreshPkoStatus,
+      refreshPkoTransactions,
+      setPkoTransactions,
       setBaseCurrency,
       cycleBaseCurrency,
       togglePrivacyBlur,
@@ -525,6 +548,7 @@ export function WealthProvider({ children }: { children: React.ReactNode }) {
       milestones,
       fx,
       pkoStatus,
+      pkoTransactions,
       privacyBlur,
       theme,
       commandPaletteOpen,
@@ -533,6 +557,7 @@ export function WealthProvider({ children }: { children: React.ReactNode }) {
       logout,
       refreshData,
       refreshPkoStatus,
+      refreshPkoTransactions,
       setBaseCurrency,
       cycleBaseCurrency,
       togglePrivacyBlur,

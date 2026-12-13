@@ -19,6 +19,7 @@ Personal multi-currency net worth tracker, historical FX vs. real-savings attrib
    - User substring rules + 30-row batched `gemini-2.5-flash` Polish merchant categorizer (with deterministic Polish keyword fallback), never re-billing existing rows or overwriting manual overrides.
    - **BLIK Offset Netting**: Refunds and friend-splits (`direction: 'offset'`) net directly against spending and category totals without inflating income.
 5. **Read-Only Idempotent Firestore Importer**: Safely imports `/users/{uid}`, `/categories`, `/snapshots`, `/debts`, and `/milestones` from a named Firestore database (`getFirestore(app, FIRESTORE_DATABASE_ID)`) inside a single PostgreSQL upsert transaction.
+6. **Spending Intelligence & Cross-Wealth Bridges**: Monthly Pace ("Burn Curve") with 3-month historical baseline & EOM projection, Daily Spend Calendar Heatmap with zero-spend day tracking, Cashflow vs. Category Stacked Monthly Trend, Recurring & Subscriptions Detector, Liquid Runway KPI, Wealth ↔ Spending Reconciliation Bridge, and global `Cmd/Ctrl + K` merchant & snapshot search.
 
 ## Scripts
 

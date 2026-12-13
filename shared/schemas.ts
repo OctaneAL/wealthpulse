@@ -201,6 +201,130 @@ export interface MilestoneAnalysisResponse {
   generatedAt: string;
 }
 
+export const PKO_SYNC_STATUSES = [
+  'ok',
+  'consent_expiring',
+  'consent_expired',
+  'error',
+  'never_synced',
+] as const;
+export type PkoSyncHealthStatus = (typeof PKO_SYNC_STATUSES)[number];
+
+export const CREDIT_DEBIT_INDICATORS = ['DBIT', 'CRDT'] as const;
+export type CreditDebitIndicator = (typeof CREDIT_DEBIT_INDICATORS)[number];
+
+export const EXPENSE_DIRECTIONS = ['expense', 'income', 'transfer', 'offset'] as const;
+export type ExpenseDirection = (typeof EXPENSE_DIRECTIONS)[number];
+
+export const EXPENSE_CATEGORIES = [
+  'Groceries',
+  'Dining & Coffee',
+  'Transport & Fuel',
+  'Housing & Utilities',
+  'Subscriptions & Digital',
+  'Shopping & Gear',
+  'Health & Fitness',
+  'Entertainment & Travel',
+  'Taxes & Fees',
+  'Salary & Income',
+  'Internal / Transfer',
+  'Other',
+] as const;
+export type ExpenseCategory = (typeof EXPENSE_CATEGORIES)[number];
+
+export const ExpenseDirectionSchema = z.enum(EXPENSE_DIRECTIONS);
+export const ExpenseCategorySchema = z.enum(EXPENSE_CATEGORIES);
+
+export interface PkoSyncStatusResponse {
+  configured: boolean;
+  connected: boolean;
+  syncInProgress: boolean;
+  sessionIdMasked: string | null;
+  accountUid: string | null;
+  accountIbanMasked: string | null;
+  currency: 'PLN';
+  aspspName: string;
+  consentValidUntil: string | null;
+  consentDaysRemaining: number | null;
+  latestBalance: number | null;
+  latestBalanceAt: string | null;
+  lastSyncAt: string | null;
+  lastSyncStatus: PkoSyncHealthStatus;
+  lastSyncMessage: string | null;
+  lastSyncedDateFrom: string | null;
+  totalTransactionsCount: number;
+}
+
+export interface PkoTransaction {
+  id: string;
+  bookingDate: string; // 'YYYY-MM-DD'
+  valueDate: string | null;
+  amount: number; // positive
+  signedAmount: number; // negative for DBIT, positive for CRDT
+  currency: 'PLN';
+  creditDebitIndicator: CreditDebitIndicator;
+  direction: ExpenseDirection;
+  category: ExpenseCategory;
+  merchantName: string;
+  rawCounterparty: string | null;
+  rawRemittance: string;
+  counterpartyAccount: string | null;
+  balanceAfter: number | null;
+  isExcluded: boolean;
+  isManualOverride: boolean;
+  isRecurring: boolean;
+  aiConfidence: number | null;
+  userNote: string | null;
+  syncedAt: string;
+}
+
+export const UpdatePkoTransactionInputSchema = z.object({
+  category: ExpenseCategorySchema.optional(),
+  direction: ExpenseDirectionSchema.optional(),
+  isExcluded: z.boolean().optional(),
+  merchantName: z.string().trim().min(1).max(160).optional(),
+  isRecurring: z.boolean().optional(),
+  userNote: z.string().max(500).nullable().optional(),
+});
+export type UpdatePkoTransactionInput = z.infer<typeof UpdatePkoTransactionInputSchema>;
+
+export interface PkoCategoryRule {
+  id: string;
+  matchPattern: string;
+  category: ExpenseCategory;
+  direction: ExpenseDirection | null;
+  isExcluded: boolean | null;
+  cleanMerchantName: string | null;
+  createdAt: string;
+}
+
+export const CreatePkoCategoryRuleInputSchema = z.object({
+  matchPattern: z.string().trim().min(1, 'Match pattern is required').max(160),
+  category: ExpenseCategorySchema,
+  direction: ExpenseDirectionSchema.nullable().optional(),
+  isExcluded: z.boolean().nullable().optional(),
+  cleanMerchantName: z.string().trim().max(160).nullable().optional(),
+});
+export type CreatePkoCategoryRuleInput = z.infer<typeof CreatePkoCategoryRuleInputSchema>;
+
+export const TriggerPkoSyncInputSchema = z.object({
+  days: z.number().int().min(1).max(365).optional().default(14),
+});
+export type TriggerPkoSyncInput = z.infer<typeof TriggerPkoSyncInputSchema>;
+
+export interface PkoSyncRunResult {
+  status: PkoSyncHealthStatus;
+  daysLookback: number;
+  dateFrom: string;
+  fetchedBookedCount: number;
+  newCount: number;
+  existingSkippedCount: number;
+  rulesMatchedCount: number;
+  geminiCategorizedCount: number;
+  fallbackCategorizedCount: number;
+  latestBalance: number | null;
+}
+
 export interface BootstrapPayload {
   settings: UserSettings;
   accounts: Account[];
@@ -208,4 +332,6 @@ export interface BootstrapPayload {
   debts: Debt[];
   milestones: Milestone[];
   fx: FxQuoteResponse;
+  pkoStatus?: PkoSyncStatusResponse;
 }
+

@@ -4,15 +4,21 @@ import type {
   CreateAccountInput,
   CreateDebtInput,
   CreateMilestoneInput,
+  CreatePkoCategoryRuleInput,
   Currency,
   Debt,
   FirestoreImportSummary,
   Milestone,
   MilestoneAnalysisResponse,
+  PkoCategoryRule,
+  PkoSyncRunResult,
+  PkoSyncStatusResponse,
+  PkoTransaction,
   Snapshot,
   UpdateAccountInput,
   UpdateDebtInput,
   UpdateMilestoneInput,
+  UpdatePkoTransactionInput,
   UpsertSnapshotInput,
   UserSettings,
 } from '@shared/schemas';
@@ -20,7 +26,8 @@ import type {
 export class ApiError extends Error {
   constructor(
     message: string,
-    public readonly status: number
+    public readonly status: number,
+    public readonly code?: string
   ) {
     super(message);
     this.name = 'ApiError';
@@ -48,12 +55,16 @@ async function request<T>(path: string, init?: RequestInit): Promise<T> {
       unauthorizedCallback?.();
     }
     const errBody = await res.json().catch(() => ({}));
-    throw new ApiError(errBody.error || 'Unauthorized', 401);
+    throw new ApiError(errBody.error || 'Unauthorized', 401, errBody.code);
   }
 
   if (!res.ok) {
     const errBody = await res.json().catch(() => ({}));
-    throw new ApiError(errBody.error || `Request failed (${res.status})`, res.status);
+    throw new ApiError(
+      errBody.error || `Request failed (${res.status})`,
+      res.status,
+      errBody.code
+    );
   }
 
   return res.json() as Promise<T>;
@@ -157,5 +168,39 @@ export const api = {
   importFirestore: () =>
     request<FirestoreImportSummary>('/api/import/firestore', {
       method: 'POST',
+    }),
+
+  // PKO Bank Polski PSD2 Sync & Expenses API (Milestone 2)
+  getPkoStatus: () => request<PkoSyncStatusResponse>('/api/pko/status'),
+  startPkoAuth: () =>
+    request<{ url: string; validUntil: string; consentDays: number }>('/api/pko/auth/start', {
+      method: 'POST',
+    }),
+  syncPko: (days = 14) =>
+    request<{ result: PkoSyncRunResult; status: PkoSyncStatusResponse }>('/api/pko/sync', {
+      method: 'POST',
+      body: JSON.stringify({ days }),
+    }),
+  getPkoTransactions: (params?: { dateFrom?: string; dateTo?: string }) => {
+    const qs = new URLSearchParams();
+    if (params?.dateFrom) qs.set('dateFrom', params.dateFrom);
+    if (params?.dateTo) qs.set('dateTo', params.dateTo);
+    const suffix = qs.toString() ? `?${qs.toString()}` : '';
+    return request<PkoTransaction[]>(`/api/pko/transactions${suffix}`);
+  },
+  updatePkoTransaction: (id: string, patch: UpdatePkoTransactionInput) =>
+    request<PkoTransaction>(`/api/pko/transactions/${encodeURIComponent(id)}`, {
+      method: 'PATCH',
+      body: JSON.stringify(patch),
+    }),
+  getPkoRules: () => request<PkoCategoryRule[]>('/api/pko/rules'),
+  createPkoRule: (input: CreatePkoCategoryRuleInput) =>
+    request<{ rule: PkoCategoryRule; retroactivelyUpdatedCount: number }>('/api/pko/rules', {
+      method: 'POST',
+      body: JSON.stringify(input),
+    }),
+  deletePkoRule: (id: string) =>
+    request<{ ok: boolean; id: string }>(`/api/pko/rules/${encodeURIComponent(id)}`, {
+      method: 'DELETE',
     }),
 };

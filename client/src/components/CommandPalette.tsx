@@ -94,7 +94,7 @@ export function CommandPalette() {
       {
         id: 'nav-expenses',
         group: 'Navigation',
-        label: 'Go to Expenses (Milestone 2 Preview)',
+        label: 'Go to Expenses & PKO Cashflow',
         icon: Receipt,
         run: () => navigate('/expenses'),
       },

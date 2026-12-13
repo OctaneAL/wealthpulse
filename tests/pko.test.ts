@@ -1,0 +1,363 @@
+import crypto from 'node:crypto';
+import { describe, expect, it, vi } from 'vitest';
+import {
+  cleanPkoRemittanceAndMerchant,
+  computeCategoryBreakdown,
+  computeExpenseCashflowKpis,
+  matchUserCategoryRule,
+} from '../shared/pko';
+import type { PkoCategoryRule, PkoTransaction } from '../shared/schemas';
+import {
+  categorizePolishPkoDeterministically,
+  type CategorizerInputItem,
+} from '../server/src/pko/categorizer';
+import {
+  ConsentExpiredError,
+  EnableBankingClient,
+  selectActivePlnAccount,
+  signEnableBankingJwt,
+  type EnableBankingRawTransaction,
+} from '../server/src/pko/enableBanking';
+import {
+  normalizeEnableBankingTransactions,
+  planPkoTransactionSync,
+} from '../server/src/pko/syncService';
+
+describe('PKO PSD2 Normalizer, Polish Cleaner, Offset Netting & Rule Precedence', () => {
+  it('generates distinct deterministic txIds for two identical same-day coffees and skips PDNG holds', () => {
+    const coffeeRaw: EnableBankingRawTransaction = {
+      status: 'BOOK',
+      booking_date: '2026-12-12',
+      credit_debit_indicator: 'DBIT',
+      transaction_amount: { amount: '18.50', currency: 'PLN' },
+      remittance_information: [
+        'Tytuł: Płatność kartą 12.12.2026 GREEN CAFFE NERO Lokalizacja: Kraj: POLSKA Miasto: WARSZAWA Adres: GREEN CAFFE NERO',
+      ],
+    };
+
+    const pendingHold: EnableBankingRawTransaction = {
+      status: 'PDNG',
+      booking_date: '2026-12-12',
+      credit_debit_indicator: 'DBIT',
+      transaction_amount: { amount: '99.00', currency: 'PLN' },
+      remittance_information: ['Pending card hold'],
+    };
+
+    const batch1 = normalizeEnableBankingTransactions([
+      coffeeRaw,
+      pendingHold,
+      { ...coffeeRaw },
+    ]);
+
+    expect(batch1).toHaveLength(2); // PDNG skipped
+    expect(batch1[0].id).toMatch(/^pko_hash_[0-9a-f]{24}$/);
+    expect(batch1[1].id).toMatch(/^pko_hash_[0-9a-f]{24}$/);
+    expect(batch1[0].id).not.toBe(batch1[1].id);
+    expect(batch1[0].signedAmount).toBe(-18.5);
+    expect(batch1[0].amount).toBe(18.5);
+
+    // Re-running with an unrelated grocery transaction in between keeps exact same deterministic IDs
+    const batch2 = normalizeEnableBankingTransactions([
+      coffeeRaw,
+      {
+        entry_reference: 'REF-BIEDRONKA-001',
+        status: 'BOOK',
+        booking_date: '2026-12-12',
+        credit_debit_indicator: 'DBIT',
+        transaction_amount: { amount: '64.20', currency: 'PLN' },
+        remittance_information: ['BIEDRONKA'],
+      },
+      { ...coffeeRaw },
+    ]);
+
+    expect(batch2).toHaveLength(3);
+    expect(batch2[0].id).toBe(batch1[0].id);
+    expect(batch2[1].id).toBe('pko_REF-BIEDRONKA-001');
+    expect(batch2[2].id).toBe(batch1[1].id);
+  });
+
+  it('cleans Polish PKO remittance strings and strips boilerplate, location tags, and card masks', () => {
+    const cardPayment = cleanPkoRemittanceAndMerchant(
+      'Lokalizacja: Kraj: POLSKA Miasto: WARSZAWA Adres: BIEDRONKA NR 4215 Tytuł: 0004928174 7482910023847 Płatność kartą 11.12.2026 Nr karty 4251xx1234',
+      null
+    );
+    expect(cardPayment.merchantName).toBe('Biedronka');
+
+    const blikWeb = cleanPkoRemittanceAndMerchant(
+      'Tytuł: 00938172391 Płatność web - kod mobilny ALLEGRO.PL Lokalizacja: Kraj: POLSKA Adres: allegro.pl',
+      null
+    );
+    expect(blikWeb.merchantName.toLowerCase()).toContain('allegro');
+
+    const orlen = categorizePolishPkoDeterministically({
+      id: 'tx-1',
+      bookingDate: '2026-12-10',
+      amount: 240,
+      creditDebitIndicator: 'DBIT',
+      fallbackMerchantName: 'Orlen',
+      rawCounterparty: null,
+      rawRemittance: 'ORLEN STACJA PALIW WARSZAWA',
+    });
+    expect(orlen.category).toBe('Transport & Fuel');
+    expect(orlen.direction).toBe('expense');
+
+    const blikFriendSplit = categorizePolishPkoDeterministically({
+      id: 'tx-2',
+      bookingDate: '2026-12-10',
+      amount: 100,
+      creditDebitIndicator: 'CRDT',
+      fallbackMerchantName: 'Jan Kowalski',
+      rawCounterparty: 'JAN KOWALSKI',
+      rawRemittance: 'Tytuł: Przelew na telefon przychodzący za obiad pizza',
+    });
+    expect(blikFriendSplit.direction).toBe('offset');
+    expect(blikFriendSplit.category).toBe('Dining & Coffee');
+  });
+
+  it('nets BLIK friend-split offsets against Real Net Spending and category totals without inflating income', () => {
+    const txs: Array<
+      Pick<PkoTransaction, 'amount' | 'direction' | 'category' | 'isExcluded'>
+    > = [
+      // Paid 200 PLN restaurant bill
+      {
+        amount: 200,
+        direction: 'expense',
+        category: 'Dining & Coffee',
+        isExcluded: false,
+      },
+      // Friend sent +100 PLN BLIK reimbursement for their half
+      {
+        amount: 100,
+        direction: 'offset',
+        category: 'Dining & Coffee',
+        isExcluded: false,
+      },
+      // Groceries 300 PLN
+      {
+        amount: 300,
+        direction: 'expense',
+        category: 'Groceries',
+        isExcluded: false,
+      },
+      // Salary 10,000 PLN
+      {
+        amount: 10000,
+        direction: 'income',
+        category: 'Salary & Income',
+        isExcluded: false,
+      },
+      // Own transfer to XTB 2,000 PLN (excluded)
+      {
+        amount: 2000,
+        direction: 'transfer',
+        category: 'Internal / Transfer',
+        isExcluded: true,
+      },
+    ];
+
+    const kpis = computeExpenseCashflowKpis(txs, 10);
+    expect(kpis.grossSpending).toBe(500); // 200 + 300
+    expect(kpis.offsetTotal).toBe(100);
+    expect(kpis.realNetSpending).toBe(400); // 500 - 100
+    expect(kpis.dailyBurnRate).toBe(40); // 400 / 10d
+    expect(kpis.realIncome).toBe(10000); // not 10,100!
+    expect(kpis.netCashflow).toBe(9600); // 10,000 - 400
+    expect(kpis.savingsRatePct).toBe(96);
+    expect(kpis.excludedTotal).toBe(2000);
+    expect(kpis.excludedCount).toBe(1);
+
+    const categories = computeCategoryBreakdown(txs);
+    const dining = categories.find((c) => c.category === 'Dining & Coffee')!;
+    const groceries = categories.find((c) => c.category === 'Groceries')!;
+
+    expect(dining.grossExpense).toBe(200);
+    expect(dining.offsetAmount).toBe(100);
+    expect(dining.netExpense).toBe(100); // 200 PLN Dining - 100 PLN BLIK offset = 100 PLN net!
+    expect(groceries.netExpense).toBe(300);
+    expect(groceries.sharePct).toBe(75);
+    expect(dining.sharePct).toBe(25);
+  });
+
+  it('enforces user rule precedence over AI categorizer and strictly preserves isManualOverride rows', async () => {
+    const rules: PkoCategoryRule[] = [
+      {
+        id: 'r-generic',
+        matchPattern: 'UBER',
+        category: 'Transport & Fuel',
+        direction: 'expense',
+        isExcluded: false,
+        cleanMerchantName: 'Uber Ride',
+        createdAt: '2026-12-01T00:00:00Z',
+      },
+      {
+        id: 'r-specific',
+        matchPattern: 'UBER EATS',
+        category: 'Dining & Coffee',
+        direction: 'expense',
+        isExcluded: false,
+        cleanMerchantName: 'Uber Eats',
+        createdAt: '2026-12-02T00:00:00Z',
+      },
+    ];
+
+    // Longest pattern ("UBER EATS") wins over shorter ("UBER")
+    const matched = matchUserCategoryRule(
+      {
+        merchantName: 'Uber Eats',
+        rawCounterparty: 'UBER EATS AMSTERDAM',
+        rawRemittance: 'Płatność kartą UBER EATS',
+      },
+      rules
+    );
+    expect(matched?.id).toBe('r-specific');
+
+    const normalized = normalizeEnableBankingTransactions([
+      // 1. Existing manually overridden row -> must NEVER be re-categorized or overwritten
+      {
+        entry_reference: 'EXISTING_MANUAL_1',
+        status: 'BOOK',
+        booking_date: '2026-12-10',
+        credit_debit_indicator: 'DBIT',
+        transaction_amount: { amount: '55.00', currency: 'PLN' },
+        remittance_information: ['UBER EATS'],
+        balance_after_transaction: { amount: '1200.00', currency: 'PLN' },
+      },
+      // 2. Brand-new row matched by user rule -> must NOT call AI categorizer
+      {
+        entry_reference: 'NEW_RULE_MATCH_2',
+        status: 'BOOK',
+        booking_date: '2026-12-11',
+        credit_debit_indicator: 'DBIT',
+        transaction_amount: { amount: '42.00', currency: 'PLN' },
+        remittance_information: ['UBER EATS WARSZAWA'],
+      },
+      // 3. Brand-new unmatched row -> sent to AI categorizer
+      {
+        entry_reference: 'NEW_AI_ROW_3',
+        status: 'BOOK',
+        booking_date: '2026-12-12',
+        credit_debit_indicator: 'DBIT',
+        transaction_amount: { amount: '129.00', currency: 'PLN' },
+        remittance_information: ['EMPIK S.A. WARSZAWA'],
+      },
+    ]);
+
+    const existingById = new Map([
+      [
+        'pko_EXISTING_MANUAL_1',
+        { id: 'pko_EXISTING_MANUAL_1', isManualOverride: true, balanceAfter: null },
+      ],
+    ]);
+
+    const mockAiCategorizer = vi.fn(async (items: readonly CategorizerInputItem[]) =>
+      items.map((it) => ({
+        id: it.id,
+        category: 'Shopping & Gear' as const,
+        direction: 'expense' as const,
+        merchantName: 'Empik',
+        isExcluded: false,
+        isRecurring: false,
+        aiConfidence: 0.96,
+        source: 'gemini' as const,
+      }))
+    );
+
+    const plan = await planPkoTransactionSync({
+      normalizedTxs: normalized,
+      existingById,
+      rules,
+      categorizer: mockAiCategorizer,
+    });
+
+    // Existing row skipped AND because isManualOverride === true, not even balanceAfterUpdates touches it
+    expect(plan.existingSkippedCount).toBe(1);
+    expect(plan.balanceAfterUpdates).toHaveLength(0);
+
+    // AI categorizer called ONLY for the 1 unmatched brand-new row
+    expect(mockAiCategorizer).toHaveBeenCalledTimes(1);
+    expect(mockAiCategorizer.mock.calls[0][0]).toHaveLength(1);
+    expect(mockAiCategorizer.mock.calls[0][0][0].id).toBe('pko_NEW_AI_ROW_3');
+
+    expect(plan.rulesMatchedCount).toBe(1);
+    expect(plan.geminiCategorizedCount).toBe(1);
+    expect(plan.toInsert).toHaveLength(2);
+
+    const ruleInserted = plan.toInsert.find((r) => r.id === 'pko_NEW_RULE_MATCH_2')!;
+    expect(ruleInserted.category).toBe('Dining & Coffee');
+    expect(ruleInserted.merchantName).toBe('Uber Eats');
+
+    const aiInserted = plan.toInsert.find((r) => r.id === 'pko_NEW_AI_ROW_3')!;
+    expect(aiInserted.category).toBe('Shopping & Gear');
+    expect(aiInserted.merchantName).toBe('Empik');
+  });
+
+  it('signs RS256 Enable Banking JWTs across escaped/base64 PEMs, picks active PLN account, and falls back 179d -> 89d', async () => {
+    const { privateKey } = crypto.generateKeyPairSync('rsa', {
+      modulusLength: 2048,
+      publicKeyEncoding: { type: 'spki', format: 'pem' },
+      privateKeyEncoding: { type: 'pkcs8', format: 'pem' },
+    });
+
+    // Test escaped \n and base64 formats
+    const escapedKey = privateKey.replace(/\n/g, '\\n');
+    const base64Key = Buffer.from(privateKey, 'utf8').toString('base64');
+
+    const jwt1 = await signEnableBankingJwt('app-uuid-123', escapedKey, 1_760_000_000_000);
+    const jwt2 = await signEnableBankingJwt('app-uuid-123', base64Key, 1_760_000_000_000);
+    expect(jwt1.split('.')).toHaveLength(3);
+    expect(jwt2.split('.')).toHaveLength(3);
+
+    // Active PLN account selection ignores EUR and DISABLED accounts
+    const selected = selectActivePlnAccount([
+      { uid: 'eur-1', currency: 'EUR', status: 'ENABLED', iban: 'PL11102000000000000000009999' },
+      { uid: 'pln-inactive', currency: 'PLN', status: 'DISABLED', iban: 'PL11102000000000000000008888' },
+      { uid: 'pln-active', currency: 'PLN', status: 'ENABLED', account_id: { iban: 'PL61102010260000042270201234' } },
+    ]);
+    expect(selected.uid).toBe('pln-active');
+    expect(selected.ibanMasked).toBe('PL61 •••• •••• 1234');
+
+    // Verify 179d -> 89d fallback and ConsentExpiredError on 401
+    let authCalls = 0;
+    const mockFetch = vi.fn(async (input: Parameters<typeof fetch>[0]) => {
+      const url = String(input);
+      if (url.includes('/aspsps')) {
+        return new Response(
+          JSON.stringify({
+            aspsps: [{ name: 'PKO Bank Polski', country: 'PL', maximum_consent_validity: 7776000 }],
+          }),
+          { status: 200 }
+        );
+      }
+      if (url.endsWith('/auth')) {
+        authCalls++;
+        if (authCalls === 1) {
+          return new Response(JSON.stringify({ message: 'valid_until exceeds 90 days' }), {
+            status: 400,
+          });
+        }
+        return new Response(JSON.stringify({ url: 'https://enablebanking.com/redirect-pko' }), {
+          status: 200,
+        });
+      }
+      return new Response(JSON.stringify({ message: 'Session expired' }), { status: 401 });
+    }) as unknown as typeof fetch;
+
+    const client = new EnableBankingClient(
+      () => ({
+        appId: 'app-uuid-123',
+        privateKeyRaw: escapedKey,
+        redirectUrl: 'https://example.up.railway.app/auth/callback',
+      }),
+      mockFetch
+    );
+
+    const started = await client.startAuthorization('state-xyz');
+    expect(authCalls).toBe(2);
+    expect(started.consentDays).toBe(89);
+    expect(started.url).toBe('https://enablebanking.com/redirect-pko');
+
+    await expect(client.fetchLatestBalance('pln-active')).rejects.toBeInstanceOf(
+      ConsentExpiredError
+    );
+  });
+});

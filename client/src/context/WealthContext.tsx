@@ -17,6 +17,7 @@ import type {
   FirestoreImportSummary,
   FxQuoteResponse,
   Milestone,
+  PkoSyncStatusResponse,
   Snapshot,
   UpdateAccountInput,
   UpdateDebtInput,
@@ -45,6 +46,7 @@ interface WealthContextValue {
   debts: Debt[];
   milestones: Milestone[];
   fx: FxQuoteResponse;
+  pkoStatus: PkoSyncStatusResponse | null;
   privacyBlur: boolean;
   theme: ThemeMode;
   commandPaletteOpen: boolean;
@@ -53,6 +55,7 @@ interface WealthContextValue {
   login: (password: string) => Promise<void>;
   logout: () => Promise<void>;
   refreshData: () => Promise<void>;
+  refreshPkoStatus: () => Promise<PkoSyncStatusResponse | null>;
 
   setBaseCurrency: (currency: Currency) => Promise<void>;
   cycleBaseCurrency: () => Promise<void>;
@@ -102,6 +105,7 @@ export function WealthProvider({ children }: { children: React.ReactNode }) {
     source: 'fallback',
     fetchedAt: new Date().toISOString(),
   });
+  const [pkoStatus, setPkoStatus] = useState<PkoSyncStatusResponse | null>(null);
 
   const [privacyBlur, setPrivacyBlur] = useState<boolean>(() => {
     try {
@@ -162,8 +166,21 @@ export function WealthProvider({ children }: { children: React.ReactNode }) {
       setDebts(payload.debts);
       setMilestones(payload.milestones);
       setFx(payload.fx);
+      if (payload.pkoStatus) {
+        setPkoStatus(payload.pkoStatus);
+      }
     } finally {
       setLoadingData(false);
+    }
+  }, []);
+
+  const refreshPkoStatus = useCallback(async () => {
+    try {
+      const next = await api.getPkoStatus();
+      setPkoStatus(next);
+      return next;
+    } catch {
+      return null;
     }
   }, []);
 
@@ -435,6 +452,7 @@ export function WealthProvider({ children }: { children: React.ReactNode }) {
       debts,
       milestones,
       fx,
+      pkoStatus,
       privacyBlur,
       theme,
       commandPaletteOpen,
@@ -442,6 +460,7 @@ export function WealthProvider({ children }: { children: React.ReactNode }) {
       login,
       logout,
       refreshData,
+      refreshPkoStatus,
       setBaseCurrency,
       cycleBaseCurrency,
       togglePrivacyBlur,
@@ -475,6 +494,7 @@ export function WealthProvider({ children }: { children: React.ReactNode }) {
       debts,
       milestones,
       fx,
+      pkoStatus,
       privacyBlur,
       theme,
       commandPaletteOpen,
@@ -482,6 +502,7 @@ export function WealthProvider({ children }: { children: React.ReactNode }) {
       login,
       logout,
       refreshData,
+      refreshPkoStatus,
       setBaseCurrency,
       cycleBaseCurrency,
       togglePrivacyBlur,

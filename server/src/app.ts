@@ -38,6 +38,9 @@ import {
 import { fxService, type FxService } from './fx';
 import { runFirestoreImport } from './importer';
 import { analyzeMilestonesWithAiFallback } from './milestones-ai';
+import { enableBankingClient, type EnableBankingClient } from './pko/enableBanking';
+import { createPkoApiRouter, createPkoCallbackHandler } from './pko/routes';
+import { getPkoStatusResponse } from './pko/syncService';
 import {
   ensureUserSettings,
   getSnapshotById,
@@ -89,12 +92,14 @@ export interface CreateAppOptions {
   db: AppDb;
   fx?: FxService;
   loginLimiter?: LoginRateLimiter;
+  ebClient?: EnableBankingClient;
 }
 
 export function createApp({
   db,
   fx = fxService,
   loginLimiter = defaultLoginRateLimiter,
+  ebClient = enableBankingClient,
 }: CreateAppOptions): express.Express {
   const app = express();
 
@@ -110,6 +115,10 @@ export function createApp({
     });
   });
 
+  // Enable Banking PSD2 OAuth redirect callback (validates single-use pendingAuthState)
+  const pkoCallbackHandler = createPkoCallbackHandler(db, ebClient);
+  app.get('/auth/callback', pkoCallbackHandler);
+
   // Public login endpoint (rate-limited)
   app.post('/api/auth/login', createLoginHandler(loginLimiter));
 
@@ -119,11 +128,14 @@ export function createApp({
   app.get('/api/auth/me', meHandler);
   app.post('/api/auth/logout', logoutHandler);
 
+  // Mount PKO PSD2 API endpoints under /api/pko/*
+  app.use('/api/pko', createPkoApiRouter(db, ebClient));
+
   // Full initial payload for fast 1-trip client load
   app.get(
     '/api/bootstrap',
     asyncHandler(async (_req, res) => {
-      const [settings, accountList, snapshotList, debtList, milestoneList, fxQuote] =
+      const [settings, accountList, snapshotList, debtList, milestoneList, fxQuote, pkoStatus] =
         await Promise.all([
           ensureUserSettings(db),
           listAccounts(db),
@@ -131,6 +143,7 @@ export function createApp({
           listDebts(db),
           listMilestones(db),
           fx.getRates(),
+          getPkoStatusResponse(db),
         ]);
 
       res.json({
@@ -140,6 +153,7 @@ export function createApp({
         debts: debtList,
         milestones: milestoneList,
         fx: fxQuote,
+        pkoStatus,
       });
     })
   );

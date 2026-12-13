@@ -5,6 +5,7 @@ import {
   Calculator,
   Check,
   Clock,
+  Landmark,
   RotateCcw,
   Save,
 } from 'lucide-react';
@@ -31,7 +32,8 @@ import { useWealth } from '../context/WealthContext';
 import { cn } from '../lib/utils';
 
 export function UpdateSnapshotPage() {
-  const { accounts, snapshots, baseCurrency, fx, saveSnapshot } = useWealth();
+  const { accounts, snapshots, baseCurrency, fx, pkoStatus, privacyBlur, saveSnapshot } =
+    useWealth();
   const navigate = useNavigate();
   const [searchParams] = useSearchParams();
 
@@ -488,8 +490,37 @@ export function UpdateSnapshotPage() {
                       </div>
                     </div>
 
-                    {/* Right: Live Delta + Math Input + Reset */}
-                    <div className="flex items-center gap-2.5 sm:justify-end">
+                    {/* Right: Opt-In PKO Hint + Live Delta + Math Input + Reset */}
+                    <div className="flex flex-wrap items-center gap-2.5 sm:justify-end">
+                      {acc.isPkoLinked && pkoStatus?.latestBalance != null && (
+                        <div className="inline-flex items-center gap-1.5 px-2.5 py-1 rounded-lg bg-sky-500/12 border border-sky-500/25 text-xs text-sky-400 tabular-nums shrink-0">
+                          <Landmark className="w-3.5 h-3.5 shrink-0" />
+                          <span>PKO Live:</span>
+                          <span
+                            className={cn(
+                              'font-mono-num font-semibold',
+                              privacyBlur && 'privacy-blur'
+                            )}
+                          >
+                            {new Intl.NumberFormat('en-US', {
+                              minimumFractionDigits: 2,
+                              maximumFractionDigits: 2,
+                            }).format(pkoStatus.latestBalance)}{' '}
+                            PLN
+                          </span>
+                          <button
+                            id={`apply-pko-live-${acc.id}`}
+                            type="button"
+                            onClick={() => {
+                              commitField(acc.id, pkoStatus.latestBalance!.toFixed(2));
+                            }}
+                            className="ml-1 px-1.5 py-0.5 rounded bg-sky-500/20 hover:bg-sky-500/35 text-[11px] font-semibold text-sky-300 transition-colors cursor-pointer"
+                          >
+                            Apply
+                          </button>
+                        </div>
+                      )}
+
                       {/* Live ± Delta Pill */}
                       {Math.abs(nativeDelta) >= 0.005 && (
                         <span

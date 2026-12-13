@@ -1,6 +1,7 @@
 import 'dotenv/config';
 import { createApp } from './app';
 import { closeDb, getDb, runMigrations } from './db/client';
+import { startPkoDailyCron } from './pko/syncService';
 import { ensureUserSettings } from './repository';
 
 async function bootstrap() {
@@ -13,6 +14,8 @@ async function bootstrap() {
   await ensureUserSettings(db);
   console.log('[wealthpulse] Database schema is up to date.');
 
+  const cronTask = startPkoDailyCron(db);
+
   const app = createApp({ db });
   const server = app.listen(port, host, () => {
     console.log(`[wealthpulse] Server listening on http://${host}:${port}`);
@@ -20,6 +23,7 @@ async function bootstrap() {
 
   const shutdown = async (signal: string) => {
     console.log(`[wealthpulse] Received ${signal}, shutting down gracefully...`);
+    cronTask?.stop();
     server.close(async () => {
       await closeDb();
       process.exit(0);

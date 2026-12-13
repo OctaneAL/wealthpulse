@@ -11,9 +11,11 @@ import {
 } from '../shared/pko';
 import type { PkoCategoryRule, PkoTransaction } from '../shared/schemas';
 import {
+  categorizeNewTransactionsWithGemini,
   categorizePolishPkoDeterministically,
   type CategorizerInputItem,
 } from '../server/src/pko/categorizer';
+import { clearOpenDataCachesForTests } from '../server/src/pko/openDataEnricher';
 import {
   ConsentExpiredError,
   EnableBankingClient,
@@ -532,5 +534,208 @@ describe('PKO PSD2 Normalizer, Polish Cleaner, Offset Netting & Rule Precedence'
     expect(biedronkaGroup.totalAmountPln).toBe(100);
     expect(biedronkaGroup.unverifiedCount).toBe(0);
   });
+
+  it('matches 2,000+ OSM Poland brands, hidden Polish POS legal entities (CITY-NAV/ASTARIUM/OTCF), and store CRDT refunds', () => {
+    // 1. OSM name-suggestion-index Polish chain not in manual keywords (e.g. Wólczanka written without diacritics on POS)
+    const wolczanka = categorizePolishPkoDeterministically({
+      id: 'tx-wolczanka',
+      bookingDate: '2026-12-11',
+      amount: 199,
+      creditDebitIndicator: 'DBIT',
+      fallbackMerchantName: 'Wolczanka',
+      rawCounterparty: null,
+      rawRemittance: 'Adres: WOLCZANKA GALERIA MOKOTOW',
+    });
+    expect(wolczanka.source).toBe('dictionary');
+    expect(wolczanka.category).toBe('Shopping & Gear');
+    expect(wolczanka.merchantName).toBe('Wólczanka');
+
+    // 2. Hidden Polish corporate legal names: CITY-NAV -> Jakdojade, ASTARIUM -> Koleo, JERONIMO MARTINS DROGERIE -> Hebe
+    const cityNav = cleanPkoRemittanceAndMerchant(
+      'Zakup biletu komunikacji miejskiej CITY-NAV SP. Z O.O.',
+      'CITY-NAV SP. Z O.O.'
+    );
+    expect(cityNav.merchantName).toBe('Jakdojade');
+    const cityNavCat = categorizePolishPkoDeterministically({
+      id: 'tx-citynav',
+      bookingDate: '2026-12-11',
+      amount: 4.4,
+      creditDebitIndicator: 'DBIT',
+      fallbackMerchantName: cityNav.merchantName,
+      rawCounterparty: 'CITY-NAV SP. Z O.O.',
+      rawRemittance: 'Zakup biletu CITY-NAV',
+    });
+    expect(cityNavCat.category).toBe('Transport & Fuel');
+
+    const hebeLegal = cleanPkoRemittanceAndMerchant(
+      'Płatność kartą JERONIMO MARTINS DROGERIE I FARMACJA SP. Z O.O.',
+      'JERONIMO MARTINS DROGERIE I FARMACJA'
+    );
+    expect(hebeLegal.merchantName).toBe('Hebe');
+    const hebeCat = categorizePolishPkoDeterministically({
+      id: 'tx-hebe',
+      bookingDate: '2026-12-11',
+      amount: 54.99,
+      creditDebitIndicator: 'DBIT',
+      fallbackMerchantName: hebeLegal.merchantName,
+      rawCounterparty: 'JERONIMO MARTINS DROGERIE I FARMACJA',
+      rawRemittance: 'JERONIMO MARTINS DROGERIE',
+    });
+    expect(hebeCat.category).toBe('Shopping & Gear');
+
+    // 3. Incoming CRDT from a retail store (e.g. Zalando SE return without the word "zwrot") -> Refund/Split ('offset'), NOT Salary!
+    const zalandoRefund = categorizePolishPkoDeterministically({
+      id: 'tx-zalando-refund',
+      bookingDate: '2026-12-12',
+      amount: 289,
+      creditDebitIndicator: 'CRDT',
+      fallbackMerchantName: 'Zalando',
+      rawCounterparty: 'ZALANDO SE',
+      rawRemittance: 'ZALANDO SE BERLIN ORDER 104928172',
+    });
+    expect(zalandoRefund.direction).toBe('offset');
+    expect(zalandoRefund.category).toBe('Shopping & Gear');
+    expect(zalandoRefund.source).toBe('dictionary');
+  });
+
+  it('short-circuits known brands before network/AI and resolves unknown Polish companies & local venues via KRS PKD and OSM Nominatim', async () => {
+    clearOpenDataCachesForTests();
+
+    const mockOpenDataFetch = vi.fn(async (input: Parameters<typeof fetch>[0]) => {
+      const url = String(input);
+      // 1. MF VAT White List lookup by 26-digit Polish bank account -> returns KRS 0000987654
+      if (url.includes('wl-api.mf.gov.pl/api/search/bank-account/61102010260000042270209999')) {
+        return new Response(
+          JSON.stringify({
+            result: {
+              subject: {
+                name: 'KUCHNIA REGIONALNA SPÓŁKA Z OGRANICZONĄ ODPOWIEDZIALNOŚCIĄ',
+                krs: '0000987654',
+              },
+            },
+          }),
+          { status: 200 }
+        );
+      }
+      // 2. KRS Open API lookup -> returns PKD 56.10.A (Restaurants)
+      if (url.includes('api-krs.ms.gov.pl/api/krs/OdpisAktualny/0000987654')) {
+        return new Response(
+          JSON.stringify({
+            odpis: {
+              dane: {
+                dzial3: {
+                  przedmiotDzialalnosci: {
+                    przedmiotPrzewazajacejDzialalnosci: [
+                      {
+                        kodDzial: '56',
+                        kodKlasa: '10',
+                        kodPodklasa: 'A',
+                        opis: 'RESTAURACJE I INNE STAŁE PLACÓWKI GASTRONOMICZNE',
+                      },
+                    ],
+                  },
+                },
+              },
+            },
+          }),
+          { status: 200 }
+        );
+      }
+      // 3. OpenStreetMap Nominatim lookup for local Wrocław bakery "Chleboteka"
+      if (url.includes('nominatim.openstreetmap.org/search') && url.includes('Chleboteka')) {
+        return new Response(
+          JSON.stringify([
+            {
+              category: 'shop',
+              type: 'bakery',
+              name: 'Chleboteka',
+              display_name: 'Chleboteka, Ruska, Wrocław, Polska',
+            },
+          ]),
+          { status: 200 }
+        );
+      }
+      return new Response('[]', { status: 200 });
+    }) as unknown as typeof fetch;
+
+    const results = await categorizeNewTransactionsWithGemini(
+      [
+        // Known chain -> must resolve offline via dictionary with ZERO network calls
+        {
+          id: 'tx-known-biedronka',
+          bookingDate: '2026-12-12',
+          amount: 82.4,
+          creditDebitIndicator: 'DBIT',
+          fallbackMerchantName: 'Biedronka',
+          rawCounterparty: null,
+          rawRemittance: 'Adres: BIEDRONKA NR 2112',
+        },
+        // Unknown Polish Sp. z o.o. transfer -> resolved via MF IBAN + KRS PKD 56.10.A -> Dining & Coffee
+        {
+          id: 'tx-krs-restaurant',
+          bookingDate: '2026-12-12',
+          amount: 145,
+          creditDebitIndicator: 'DBIT',
+          fallbackMerchantName: 'Kuchnia Regionalna',
+          rawCounterparty: 'KUCHNIA REGIONALNA SP. Z O.O.',
+          rawRemittance: 'Zamowienie nr 8812',
+          counterpartyAccount: 'PL61102010260000042270209999',
+        },
+        // Unknown local neighborhood shop -> resolved via OSM Nominatim (`Miasto: WROCLAW`) -> shop=bakery -> Groceries
+        {
+          id: 'tx-osm-bakery',
+          bookingDate: '2026-12-12',
+          amount: 24.5,
+          creditDebitIndicator: 'DBIT',
+          fallbackMerchantName: 'Chleboteka',
+          rawCounterparty: null,
+          rawRemittance:
+            'Lokalizacja: Kraj: POLSKA Miasto: WROCLAW Adres: CHLEBOTEKA RUSKA Płatność kartą',
+        },
+        // Duplicate swipe at exact same local bakery -> deduplicated (no extra network call!)
+        {
+          id: 'tx-osm-bakery-2',
+          bookingDate: '2026-12-13',
+          amount: 18.0,
+          creditDebitIndicator: 'DBIT',
+          fallbackMerchantName: 'Chleboteka',
+          rawCounterparty: null,
+          rawRemittance:
+            'Lokalizacja: Kraj: POLSKA Miasto: WROCLAW Adres: CHLEBOTEKA RUSKA Płatność kartą',
+        },
+      ],
+      undefined, // No Gemini API key needed!
+      [],
+      { fetchFn: mockOpenDataFetch, skipRateDelay: true }
+    );
+
+    expect(results).toHaveLength(4);
+    expect(results[0]).toMatchObject({
+      id: 'tx-known-biedronka',
+      category: 'Groceries',
+      source: 'dictionary',
+    });
+    expect(results[1]).toMatchObject({
+      id: 'tx-krs-restaurant',
+      category: 'Dining & Coffee',
+      source: 'open_data',
+    });
+    expect(results[2]).toMatchObject({
+      id: 'tx-osm-bakery',
+      category: 'Groceries',
+      merchantName: 'Chleboteka',
+      source: 'open_data',
+    });
+    expect(results[3]).toMatchObject({
+      id: 'tx-osm-bakery-2',
+      category: 'Groceries',
+      merchantName: 'Chleboteka',
+      source: 'open_data',
+    });
+
+    // Only 3 HTTP calls total: 1 MF White List + 1 KRS API + 1 OSM Nominatim (Biedronka was 0 calls, 2nd Chleboteka was deduplicated!)
+    expect(mockOpenDataFetch).toHaveBeenCalledTimes(3);
+  });
 });
+
 

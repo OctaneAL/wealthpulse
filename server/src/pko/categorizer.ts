@@ -1,5 +1,5 @@
 import { GoogleGenAI, Type } from '@google/genai';
-import { isPaymentGatewayName } from '../../../shared/pko';
+import { cleanPkoRemittanceAndMerchant, isPaymentGatewayName } from '../../../shared/pko';
 import {
   EXPENSE_CATEGORIES,
   EXPENSE_DIRECTIONS,
@@ -7,6 +7,10 @@ import {
   type ExpenseCategory,
   type ExpenseDirection,
 } from '../../../shared/schemas';
+import {
+  enrichUnmatchedTransactionsWithOpenData,
+  matchOsmPolandBrandIndex,
+} from './openDataEnricher';
 
 export interface CategorizerInputItem {
   id: string;
@@ -16,6 +20,7 @@ export interface CategorizerInputItem {
   fallbackMerchantName: string;
   rawCounterparty: string | null;
   rawRemittance: string;
+  counterpartyAccount?: string | null;
 }
 
 export interface CategorizerOutputItem {
@@ -26,7 +31,7 @@ export interface CategorizerOutputItem {
   isExcluded: boolean;
   isRecurring: boolean;
   aiConfidence: number | null;
-  source: 'gemini' | 'fallback';
+  source: 'dictionary' | 'open_data' | 'gemini' | 'fallback';
 }
 
 export interface UserCategorizationExample {
@@ -59,7 +64,7 @@ const POLISH_EXPENSE_KEYWORDS: KeywordRule[] = [
   {
     pattern: plWordRegex(
       [
-        'jeronimo\\s+martins',
+        'jeronimo\\s+martins(?!\\s+drogerie)',
         'jmp\\s+s\\.?a',
         'biedronka',
         'lidl',
@@ -182,10 +187,13 @@ const POLISH_EXPENSE_KEYWORDS: KeywordRule[] = [
         'uber\\s*\\*?\\s*eats',
         'bolt\\s*food',
         'pyszne',
+        'takeaway\\.com',
         'glovo',
+        'restaurant\\s+partner\\s+polska',
         'wolt',
         'too\\s+good\\s+to\\s+go',
         'amrest',
+        'sfinks\\s+polska',
         'green\\s*caffe\\s*nero',
         'starbucks',
         'costa\\s*coffee',
@@ -249,9 +257,13 @@ const POLISH_EXPENSE_KEYWORDS: KeywordRule[] = [
         'lotos',
         'avia',
         'jakdojade',
-        'skycash',
+        'city-nav',
+        'koleo',
+        'astarium',
+        'sky-?cash',
         'mpay',
         'mobilet',
+        'mobile\\s+traffic\\s+data',
         'freenow',
         'free\\s*now',
         'itaxi',
@@ -483,13 +495,16 @@ const POLISH_EXPENSE_KEYWORDS: KeywordRule[] = [
         'flying\\s*tiger',
         'homla',
         'duka',
+        'jeronimo\\s+martins\\s+drogerie',
+        'lagardere',
+        'inmedio',
       ],
       true
     ),
     category: 'Shopping & Gear',
   },
   {
-    pattern: plWordRegex(['olx', 'dpd', 'dhl', 'h&m', 'cos', 'lpp', 'house', 'ccc', '4f', 'nike', 'adidas', 'action', 'kik']),
+    pattern: plWordRegex(['olx', 'dpd', 'dhl', 'h&m', 'cos', 'lpp', 'house', 'ccc', '4f', 'otcf', 'nike', 'adidas', 'action', 'kik']),
     category: 'Shopping & Gear',
   },
 
@@ -681,10 +696,12 @@ function inferOffsetCategoryFromText(haystack: string): ExpenseCategory {
 }
 
 /**
- * Deterministic Polish PKO BP keyword categorizer:
- * - Recognizes Polish brands, diacritics, and corporate legal entities (Jeronimo Martins, TERG, Euro-net, AmRest).
- * - Never blindly guesses `Dining & Coffee` or `Salary & Income` on ambiguous P2P BLIKs or opaque payment gateways;
- *   leaves ambiguous rows honestly in `'Other'` (`Needs Review`) with low confidence.
+ * Deterministic Polish PKO BP & OpenStreetMap Brand Dictionary categorizer (0 tokens, < 1 ms/tx):
+ * - Matches curated Polish brands/diacritics/legal entities (`Jeronimo Martins`, `TERG`, `Euro-net`, `CITY-NAV`, `ASTARIUM`, `OTCF`)
+ *   PLUS 2,060+ Poland & Global retail/food/transit/health chains from OpenStreetMap `name-suggestion-index`.
+ * - Detects incoming `CRDT` store/ticket refunds from retail brands (`Zalando`, `Allegro`, `PKP`, etc.) as `Refund / Bill Split` (`offset`)
+ *   instead of misclassifying them as `Salary & Income`.
+ * - Leaves ambiguous P2P BLIKs and opaque payment gateways honestly in `'Other'` (`Needs Review`).
  */
 export function categorizePolishPkoDeterministically(
   item: CategorizerInputItem
@@ -704,24 +721,34 @@ export function categorizePolishPkoDeterministically(
       merchantName: item.fallbackMerchantName,
       isExcluded: true,
       isRecurring: false,
-      aiConfidence: 0.9,
-      source: 'fallback',
+      aiConfidence: 0.92,
+      source: 'dictionary',
     };
   }
 
-  // 2. Incoming credits (CRDT): only classify as Refund/Split ('offset') or Salary when clear evidence exists!
+  const osmBrandHit = matchOsmPolandBrandIndex(
+    item.fallbackMerchantName,
+    item.rawCounterparty,
+    item.rawRemittance
+  );
+
+  // 2. Incoming credits (CRDT): distinguish Store Refunds vs Bill Splits vs Salary vs Ambiguous P2P
   if (item.creditDebitIndicator === 'CRDT') {
+    const keywordCat = inferExpenseCategoryFromText(haystack);
+
     if (REFUND_RE.test(haystack)) {
-      const cat = inferExpenseCategoryFromText(haystack);
+      const resolvedCat = keywordCat.matched
+        ? keywordCat.category
+        : osmBrandHit?.category ?? 'Shopping & Gear';
       return {
         id: item.id,
-        category: cat.matched ? cat.category : 'Shopping & Gear',
+        category: resolvedCat,
         direction: 'offset',
-        merchantName: item.fallbackMerchantName,
+        merchantName: osmBrandHit?.brandName || item.fallbackMerchantName,
         isExcluded: false,
         isRecurring: false,
-        aiConfidence: cat.matched ? 0.9 : 0.7,
-        source: 'fallback',
+        aiConfidence: keywordCat.matched || osmBrandHit ? 0.92 : 0.75,
+        source: 'dictionary',
       };
     }
 
@@ -735,15 +762,34 @@ export function categorizePolishPkoDeterministically(
         merchantName: item.fallbackMerchantName,
         isExcluded: false,
         isRecurring: false,
-        aiConfidence: 0.8,
-        source: 'fallback',
+        aiConfidence: 0.85,
+        source: 'dictionary',
       };
     }
 
-    // Clear salary / invoice / company payout
+    // Known consumer store/airline/rail inflow without salary keywords -> card/order refund!
+    if (!SALARY_INCOME_RE.test(haystack) && !BLIK_P2P_RE.test(haystack)) {
+      if (keywordCat.matched || osmBrandHit) {
+        return {
+          id: item.id,
+          category: keywordCat.matched ? keywordCat.category : osmBrandHit!.category,
+          direction: 'offset',
+          merchantName: osmBrandHit?.brandName || item.fallbackMerchantName,
+          isExcluded: false,
+          isRecurring: false,
+          aiConfidence: 0.88,
+          source: 'dictionary',
+        };
+      }
+    }
+
+    // Clear salary / invoice / corporate B2B payout
     if (
       SALARY_INCOME_RE.test(haystack) ||
-      (COMPANY_ENTITY_RE.test(item.rawCounterparty ?? '') && !BLIK_P2P_RE.test(haystack))
+      (COMPANY_ENTITY_RE.test(item.rawCounterparty ?? '') &&
+        !BLIK_P2P_RE.test(haystack) &&
+        !isPaymentGatewayName(item.rawCounterparty ?? '') &&
+        item.amount >= 500)
     ) {
       return {
         id: item.id,
@@ -753,7 +799,7 @@ export function categorizePolishPkoDeterministically(
         isExcluded: false,
         isRecurring: SALARY_INCOME_RE.test(haystack),
         aiConfidence: 0.9,
-        source: 'fallback',
+        source: 'dictionary',
       };
     }
 
@@ -771,33 +817,70 @@ export function categorizePolishPkoDeterministically(
     };
   }
 
-  // 3. Outgoing debits (DBIT)
+  // 3. Outgoing debits (DBIT): Curated Polish Keywords -> 2,060-Brand OSM Poland Index -> Unmatched Fallback
   const matched = inferExpenseCategoryFromText(haystack);
-  if (!matched.matched) {
+  if (matched.matched) {
+    const isRentRecurring =
+      matched.category === 'Housing & Utilities' &&
+      plWordRegex(
+        [
+          'czynsz',
+          'wspólnota',
+          'wspolnota',
+          'spółdzielnia',
+          'najem',
+          'pge',
+          'tauron',
+          'enea',
+          'veolia',
+        ],
+        true
+      ).test(haystack);
+
+    // Prefer accented display name from OSM NSI if merchantName matches that brand cleanly (e.g. "Zabka" -> "Żabka")
+    const merchantOnlyOsm = matchOsmPolandBrandIndex(
+      item.fallbackMerchantName,
+      item.rawCounterparty,
+      null
+    );
+    const refinedMerchant =
+      merchantOnlyOsm && merchantOnlyOsm.category === matched.category
+        ? merchantOnlyOsm.brandName
+        : item.fallbackMerchantName;
+
     return {
       id: item.id,
-      category: 'Other',
+      category: matched.category,
       direction: 'expense',
-      merchantName: item.fallbackMerchantName,
+      merchantName: refinedMerchant,
       isExcluded: false,
-      isRecurring: false,
-      aiConfidence: 0.25,
-      source: 'fallback',
+      isRecurring: matched.recurring || isRentRecurring,
+      aiConfidence: 0.92,
+      source: 'dictionary',
     };
   }
 
-  const isRentRecurring =
-    matched.category === 'Housing & Utilities' &&
-    plWordRegex(['czynsz', 'wspólnota', 'wspolnota', 'spółdzielnia', 'najem', 'pge', 'tauron', 'enea', 'veolia'], true).test(haystack);
+  if (osmBrandHit) {
+    return {
+      id: item.id,
+      category: osmBrandHit.category,
+      direction: 'expense',
+      merchantName: osmBrandHit.brandName || item.fallbackMerchantName,
+      isExcluded: false,
+      isRecurring: osmBrandHit.isRecurring,
+      aiConfidence: 0.9,
+      source: 'dictionary',
+    };
+  }
 
   return {
     id: item.id,
-    category: matched.category,
+    category: 'Other',
     direction: 'expense',
     merchantName: item.fallbackMerchantName,
     isExcluded: false,
-    isRecurring: matched.recurring || isRentRecurring,
-    aiConfidence: 0.88,
+    isRecurring: false,
+    aiConfidence: 0.25,
     source: 'fallback',
   };
 }
@@ -814,8 +897,30 @@ function sleep(ms: number): Promise<void> {
   return new Promise((resolve) => setTimeout(resolve, ms));
 }
 
+function isUnknowableWithoutUserContext(item: CategorizerInputItem): boolean {
+  const { cleanedRemittance } = cleanPkoRemittanceAndMerchant(item.rawRemittance, null);
+  const meaningfulWords = cleanedRemittance
+    .replace(/\b[A-Z0-9_-]*\d[A-Z0-9_-]*\b/gi, ' ')
+    .trim();
+
+  // 1. Unlabelled P2P BLIK ("Przelew na telefon") with zero memo words
+  if (BLIK_P2P_RE.test(item.rawRemittance) && !/[a-zA-ZąćęłńóśźżĄĆĘŁŃÓŚŹŻ]{3,}/.test(meaningfulWords)) {
+    return true;
+  }
+
+  // 2. Opaque payment gateway (PayPro/Przelewy24/PayU/Tpay/Autopay) with only an order code and no store name
+  if (
+    isPaymentGatewayName(item.fallbackMerchantName) &&
+    isPaymentGatewayName(item.rawCounterparty || item.fallbackMerchantName) &&
+    !/[a-zA-ZąćęłńóśźżĄĆĘŁŃÓŚŹŻ]{4,}/.test(meaningfulWords)
+  ) {
+    return true;
+  }
+
+  return false;
+}
+
 function buildDeduplicationKey(item: CategorizerInputItem): string {
-  // Opaque payment gateways or P2P BLIK transfers vary per individual remittance, so keep full remittance signature
   const isGateway =
     isPaymentGatewayName(item.fallbackMerchantName) ||
     (item.rawCounterparty ? isPaymentGatewayName(item.rawCounterparty) : false);
@@ -828,40 +933,94 @@ function buildDeduplicationKey(item: CategorizerInputItem): string {
   return `${item.creditDebitIndicator}|${item.fallbackMerchantName.toLowerCase()}`;
 }
 
+export interface CategorizerPipelineOptions {
+  fetchFn?: typeof fetch;
+  skipRateDelay?: boolean;
+  maxNetworkLookups?: number;
+}
+
 /**
- * Categorizes PKO transactions using `gemini-2.5-flash`:
- * - Deduplicates repeating merchants first so 300 card swipes become ~40 unique merchant prompts (preventing 429 rate-limits).
- * - Injects the user's saved rules & manually verified rows as few-shot context.
- * - Retries transient 429 / 5xx Gemini errors with backoff, falling back to `categorizePolishPkoDeterministically`.
+ * Multi-stage transaction categorization pipeline:
+ * 1. Offline Deterministic Polish Keywords + 2,060-Brand OSM Poland `name-suggestion-index` (0 tokens, < 1ms/tx).
+ * 2. Open-Data Registry Lookups on remaining unknown merchants:
+ *    - Polish MF VAT White List + KRS API -> official `PKD` business activity code (`Sp. z o.o.` / `S.A.`).
+ *    - OpenStreetMap Poland Nominatim POI (`Miasto:` + merchant name -> real-world `shop=*` / `amenity=*`).
+ * 3. Deduplicated `gemini-2.5-flash` (`thinkingBudget: 0`) ONLY for the remaining ~5-15% unknown tail.
  */
 export async function categorizeNewTransactionsWithGemini(
   items: readonly CategorizerInputItem[],
   apiKey: string | undefined = process.env.GEMINI_API_KEY,
-  userExamples: readonly UserCategorizationExample[] = []
+  userExamples: readonly UserCategorizationExample[] = [],
+  options?: CategorizerPipelineOptions
 ): Promise<CategorizerOutputItem[]> {
   if (items.length === 0) return [];
 
-  const trimmedKey = apiKey?.trim();
-  if (!trimmedKey) {
-    return items.map(categorizePolishPkoDeterministically);
+  const resolvedById = new Map<string, CategorizerOutputItem>();
+  const unresolvedAfterDictionary: CategorizerInputItem[] = [];
+
+  // Stage A: Instant offline Brand Dictionary + Polish Legal Entities + Unknowable Short-Circuit
+  for (const item of items) {
+    const det = categorizePolishPkoDeterministically(item);
+    if (det.source === 'dictionary' || isUnknowableWithoutUserContext(item)) {
+      resolvedById.set(item.id, det);
+    } else {
+      unresolvedAfterDictionary.push(item);
+    }
   }
 
-  // Group items by merchant/remittance signature so repeating merchants are billed & latency-paid only once
+  if (unresolvedAfterDictionary.length === 0) {
+    return items.map((item) => resolvedById.get(item.id)!);
+  }
+
+  // Stage B: Free Open-Data Lookups (Polish KRS/MF PKD + OpenStreetMap Poland POI)
+  const openDataHits = await enrichUnmatchedTransactionsWithOpenData(
+    unresolvedAfterDictionary.map((it) => ({
+      id: it.id,
+      bookingDate: it.bookingDate,
+      creditDebitIndicator: it.creditDebitIndicator,
+      merchantName: it.fallbackMerchantName,
+      rawCounterparty: it.rawCounterparty,
+      rawRemittance: it.rawRemittance,
+      counterpartyAccount: it.counterpartyAccount ?? null,
+    })),
+    options?.fetchFn ?? fetch,
+    {
+      skipRateDelay: options?.skipRateDelay,
+      maxNetworkLookups: options?.maxNetworkLookups,
+    }
+  );
+
+  const unresolvedForGemini: CategorizerInputItem[] = [];
+  for (const item of unresolvedAfterDictionary) {
+    const hit = openDataHits.get(item.id);
+    if (hit) {
+      resolvedById.set(item.id, {
+        id: item.id,
+        category: hit.category,
+        direction: item.creditDebitIndicator === 'CRDT' ? 'offset' : 'expense',
+        merchantName: hit.merchantName || item.fallbackMerchantName,
+        isExcluded: false,
+        isRecurring: hit.isRecurring,
+        aiConfidence: hit.aiConfidence,
+        source: 'open_data',
+      });
+    } else {
+      unresolvedForGemini.push(item);
+    }
+  }
+
+  const trimmedKey = apiKey?.trim();
+  if (!trimmedKey || unresolvedForGemini.length === 0) {
+    return items.map(
+      (item) => resolvedById.get(item.id) ?? categorizePolishPkoDeterministically(item)
+    );
+  }
+
+  // Stage C: Deduplicated Gemini 2.5 Flash (`thinkingBudget: 0`) ONLY for the remaining tail
   const groupsByKey = new Map<string, CategorizerInputItem[]>();
   const representatives: CategorizerInputItem[] = [];
 
-  for (const item of items) {
-    // If the merchant is purely an opaque payment gateway with no letters in remittance beyond gateway boilerplate,
-    // skip Gemini hallucination and mark honestly as Needs Review ('Other')
-    const onlyOpaqueGateway =
-      isPaymentGatewayName(item.fallbackMerchantName) &&
-      !inferExpenseCategoryFromText(`${item.fallbackMerchantName} ${item.rawRemittance}`).matched &&
-      isPaymentGatewayName(item.rawCounterparty || item.fallbackMerchantName);
-
-    if (onlyOpaqueGateway && !/[a-zA-ZąćęłńóśźżĄĆĘŁŃÓŚŹŻ]{4,}\.[a-z]{2,3}/i.test(item.rawRemittance)) {
-      // Still let Gemini try if remittance has descriptive words; otherwise group normally
-    }
-
+  for (const item of unresolvedForGemini) {
     const sig = buildDeduplicationKey(item);
     let bucket = groupsByKey.get(sig);
     if (!bucket) {
@@ -890,7 +1049,7 @@ export async function categorizeNewTransactionsWithGemini(
     const chunk = representatives.slice(offset, offset + GEMINI_BATCH_SIZE);
 
     if (offset > 0) {
-      await sleep(350); // Gentle pacing across multi-batch backfills
+      await sleep(350);
     }
 
     const compactInput = chunk.map((tx) => ({
@@ -910,16 +1069,19 @@ export async function categorizeNewTransactionsWithGemini(
           model: 'gemini-2.5-flash',
           contents: [
             'You are an expert Polish personal finance & PKO Bank Polski transaction categorizer.',
-            'Categorize each transaction in the input JSON array using these strict rules:',
-            '1. Polish merchants & legal corporate names: Jeronimo Martins/JMP/Biedronka/Lidl/Żabka/Dino/Auchan/Carrefour/Kaufland/Putka -> "Groceries"; Orlen/Circle K/Jakdojade/Uber (ride)/Bolt (ride)/PKP/Intercity/ZTM/MPK/FlixBus/Parking -> "Transport & Fuel"; Allegro/InPost/Rossmann/Hebe/Zalando/Zara/Reserved/LPP/CCC/TERG (Media Expert)/Euro-net (RTV Euro AGD)/Empik/Pepco/Decathlon -> "Shopping & Gear"; ZUS/Urząd Skarbowy/Mikrorachunek/Podatek -> "Taxes & Fees"; Netflix/Spotify/Apple/Google/OpenAI/Play/P4/Orange/T-Mobile/UPC/Vectra -> "Subscriptions & Digital" (isRecurring: true); AmRest/Green Caffe Nero/Starbucks/McDonalds/KFC/Pyszne/Wolt/Glovo/Uber Eats/Bolt Food/restaurants/cafes/bakeries -> "Dining & Coffee"; Apteka/DOZ/LuxMed/Medicover/Zdrofit/MultiSport/Benefit Systems/Booksy -> "Health & Fitness"; Cinema City/Helios/Booking.com/Airbnb/Ryanair/Wizz Air/LOT/Steam/PlayStation -> "Entertainment & Travel".',
+            'Categorize each remaining long-tail Polish transaction in the input JSON array using these strict rules:',
+            '1. Infer the Polish business type accurately (bakeries/delis/food shops -> "Groceries"; restaurants/cafes/bars/food delivery -> "Dining & Coffee"; fuel/transit/taxis/parking/tolls/car service -> "Transport & Fuel"; retail/clothes/electronics/pharmacies-cosmetics/couriers/e-commerce -> "Shopping & Gear"; SaaS/streaming/telecom/hosting -> "Subscriptions & Digital" with isRecurring: true; medical/dental/labs/pharmacies/gyms/barbers/beauty -> "Health & Fitness"; rent/utilities/housing cooperatives -> "Housing & Utilities"; cinemas/hotels/flights/events/games -> "Entertainment & Travel"; taxes/government/insurance/bank fees -> "Taxes & Fees").',
             '2. Own account transfers, savings, Revolut/Wise/ZEN top-ups, or XTB/IKE/IKZE/IBKR brokerage transfers -> direction: "transfer", category: "Internal / Transfer", isExcluded: true.',
             '3. Outgoing DBIT purchases MUST use direction: "expense" (or "transfer" if own transfer). Never assign "income" or "offset" to a DBIT row.',
-            '4. Incoming CRDT rows: ONLY use direction: "offset" (Refund / Bill Split) when it is clearly a store refund ("zwrot") or a friend splitting a specific expense (e.g. "za obiad", "pizza", "paliwo", "bilety"). ONLY use category: "Salary & Income" for genuine salaries, B2B invoices, or bank interest. If an incoming CRDT is a generic P2P transfer from a person ("Przelew na telefon") without a clear food/bill-split note or salary title, set direction: "income", category: "Other", and confidence: 0.35 so the user can review it!',
-            '5. HONEST UNCERTAINTY: If an outgoing payment only shows an opaque payment gateway (e.g. "PayPro S.A.", "PayU S.A.", "Przelewy24", "Tpay", "Autopay") with just an order ID and NO recognizable store or domain, DO NOT GUESS — set category: "Other" and confidence: 0.3.',
+            '4. Incoming CRDT rows: ONLY use direction: "offset" (Refund / Bill Split) when it is clearly a store refund or a friend splitting a specific expense. ONLY use category: "Salary & Income" for genuine salaries, B2B invoices, or bank interest. If an incoming CRDT is a generic P2P transfer from a person without a clear note, set direction: "income", category: "Other", and confidence: 0.35.',
+            '5. HONEST UNCERTAINTY: If a payment only shows an opaque gateway or unrecognizable personal name/code with no clear business clue, DO NOT GUESS — set category: "Other" and confidence: 0.3.',
             ...fewShotLines,
             `Transactions JSON: ${JSON.stringify(compactInput)}`,
           ].join('\n'),
           config: {
+            thinkingConfig: {
+              thinkingBudget: 0,
+            },
             responseMimeType: 'application/json',
             responseSchema: {
               type: Type.ARRAY,
@@ -964,7 +1126,6 @@ export async function categorizeNewTransactionsWithGemini(
               if (!sourceItem) continue;
               if (!isValidCategory(row.category) || !isValidDirection(row.direction)) continue;
 
-              // Enforce DBIT sanity: outgoing debits cannot be 'income' or 'offset'
               let direction = row.direction;
               if (
                 sourceItem.creditDebitIndicator === 'DBIT' &&
@@ -1007,29 +1168,31 @@ export async function categorizeNewTransactionsWithGemini(
           await sleep(1200 * Math.pow(2, attempt));
           continue;
         }
-        console.warn('[pko-categorizer] Gemini batch failed, falling back to Polish keyword rules:', err);
+        console.warn(
+          '[pko-categorizer] Gemini batch failed, falling back to deterministic result:',
+          err
+        );
         break;
       }
     }
   }
 
-  // Fan representative results back out to every transaction in each deduplicated group
-  const finalById = new Map<string, CategorizerOutputItem>();
   for (const bucket of groupsByKey.values()) {
     const rep = bucket[0];
     const aiRes = repResultsById.get(rep.id);
     if (aiRes) {
       for (const item of bucket) {
-        finalById.set(item.id, { id: item.id, ...aiRes });
+        resolvedById.set(item.id, { id: item.id, ...aiRes });
       }
     } else {
       for (const item of bucket) {
-        finalById.set(item.id, categorizePolishPkoDeterministically(item));
+        resolvedById.set(item.id, categorizePolishPkoDeterministically(item));
       }
     }
   }
 
   return items.map(
-    (item) => finalById.get(item.id) ?? categorizePolishPkoDeterministically(item)
+    (item) => resolvedById.get(item.id) ?? categorizePolishPkoDeterministically(item)
   );
 }
+

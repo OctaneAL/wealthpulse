@@ -363,6 +363,7 @@ export interface ReanalyzePkoTransactionsResponse {
   totalEvaluated: number;
   updatedCount: number;
   rulesMatchedCount: number;
+  dictionaryAndOpenDataCount?: number;
   geminiCategorizedCount: number;
   fallbackCategorizedCount: number;
   stillNeedsReviewCount: number;

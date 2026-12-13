@@ -467,8 +467,9 @@ export function ExpensesPage() {
       const res = await api.reanalyzePkoTransactions(reanalyzeScope);
       setReanalyzeModalOpen(false);
       await loadTransactionsAndRules();
+      const dictCount = res.dictionaryAndOpenDataCount ?? 0;
       pushToast(
-        `Re-analyzed ${res.totalEvaluated} unverified row(s) · ${res.rulesMatchedCount} rule matches, ${res.geminiCategorizedCount} AI · ${res.stillNeedsReviewCount} left in review`
+        `Re-analyzed ${res.totalEvaluated} row(s) · ${res.rulesMatchedCount} rules, ${dictCount} OSM/PKD lookups, ${res.geminiCategorizedCount} AI · ${res.stillNeedsReviewCount} left in review`
       );
     } catch (err) {
       pushToast(err instanceof Error ? err.message : 'Failed to re-analyze transactions', 'error');

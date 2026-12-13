@@ -369,6 +369,7 @@ export async function planPkoTransactionSync(params: {
       fallbackMerchantName: tx.fallbackMerchantName,
       rawCounterparty: tx.rawCounterparty,
       rawRemittance: tx.rawRemittance,
+      counterpartyAccount: tx.counterpartyAccount,
     }));
 
     const categorized = await categorizer(aiInputs);
@@ -926,6 +927,7 @@ export async function reanalyzePkoTransactions(
     }
   }
 
+  let dictionaryAndOpenDataCount = 0;
   let geminiCategorizedCount = 0;
   let fallbackCategorizedCount = 0;
 
@@ -938,6 +940,7 @@ export async function reanalyzePkoTransactions(
       fallbackMerchantName: cleanedMerchant,
       rawCounterparty: row.rawCounterparty,
       rawRemittance: row.rawRemittance,
+      counterpartyAccount: row.counterpartyAccount,
     }));
 
     const aiResults = customCategorizer
@@ -951,8 +954,13 @@ export async function reanalyzePkoTransactions(
 
     for (const { row, cleanedMerchant } of needsAi) {
       const cat = byId.get(row.id);
-      if (cat?.source === 'gemini') geminiCategorizedCount++;
-      else fallbackCategorizedCount++;
+      if (cat?.source === 'gemini') {
+        geminiCategorizedCount++;
+      } else if (cat?.source === 'dictionary' || cat?.source === 'open_data') {
+        dictionaryAndOpenDataCount++;
+      } else {
+        fallbackCategorizedCount++;
+      }
 
       const direction =
         cat?.direction ?? (row.creditDebitIndicator === 'CRDT' ? 'income' : 'expense');
@@ -1005,6 +1013,7 @@ export async function reanalyzePkoTransactions(
     totalEvaluated: candidates.length,
     updatedCount: updates.length,
     rulesMatchedCount,
+    dictionaryAndOpenDataCount,
     geminiCategorizedCount,
     fallbackCategorizedCount,
     stillNeedsReviewCount,

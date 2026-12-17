@@ -152,8 +152,14 @@ export interface EnableBankingSessionResult {
 }
 
 export interface EnableBankingRawBalance {
+  name?: string;
   balance_type?: string;
   balance_amount?: {
+    amount?: string | number;
+    currency?: string;
+  };
+  credit_limit_included?: boolean;
+  credit_limit?: {
     amount?: string | number;
     currency?: string;
   };
@@ -242,6 +248,11 @@ export function selectActivePlnAccount(
   };
 }
 
+/**
+ * Selects the real spendable ("Available" / PolishAPI `availableBalance` / "Dostępne środki")
+ * PLN balance so unsettled PKO card holds ("blokady") are already deducted, falling back to
+ * booked balance (`ITBD` / `CLBD`) only when an available/expected balance is absent.
+ */
 export function selectPrimaryBalance(
   balances: readonly EnableBankingRawBalance[]
 ): { amount: number; referenceAt: Date } | null {
@@ -253,7 +264,8 @@ export function selectPrimaryBalance(
 
   if (plnBalances.length === 0) return null;
 
-  const priorityOrder = ['CLBD', 'XPCD', 'ITBD', 'ITAV', 'CLAV'];
+  // Prefer Available / Expected balances (card holds already subtracted) over Booked balances
+  const priorityOrder = ['ITAV', 'CLAV', 'XPCD', 'VALU', 'ITBD', 'CLBD'];
   let chosen: EnableBankingRawBalance | undefined;
 
   for (const code of priorityOrder) {
@@ -262,10 +274,21 @@ export function selectPrimaryBalance(
   }
 
   if (!chosen) {
-    chosen = plnBalances[0];
+    chosen =
+      plnBalances.find((b) => /available|dostępne|dostepne/i.test(b.name ?? '')) ??
+      plnBalances[0];
   }
 
-  const amount = Number(Number(chosen.balance_amount!.amount).toFixed(2));
+  let rawAmount = Number(chosen.balance_amount!.amount);
+  if (chosen.credit_limit_included) {
+    const limitAmt = Number(chosen.credit_limit?.amount);
+    const limitCur = (chosen.credit_limit?.currency || 'PLN').toUpperCase();
+    if (limitCur === 'PLN' && Number.isFinite(limitAmt) && limitAmt > 0) {
+      rawAmount -= limitAmt;
+    }
+  }
+
+  const amount = Number(rawAmount.toFixed(2));
   const parsedTime = chosen.last_change_date_time
     ? new Date(chosen.last_change_date_time)
     : chosen.reference_date

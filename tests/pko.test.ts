@@ -23,6 +23,7 @@ import {
   ConsentExpiredError,
   EnableBankingClient,
   selectActivePlnAccount,
+  selectPrimaryBalance,
   signEnableBankingJwt,
   type EnableBankingRawTransaction,
 } from '../server/src/pko/enableBanking';
@@ -323,6 +324,31 @@ describe('PKO PSD2 Normalizer, Polish Cleaner, Offset Netting & Rule Precedence'
     ]);
     expect(selected.uid).toBe('pln-active');
     expect(selected.ibanMasked).toBe('PL61 •••• •••• 1234');
+
+    // Balance selector prefers Available balance (ITAV / CLAV / XPCD — card holds deducted) over Booked (CLBD)
+    const pickedAvailable = selectPrimaryBalance([
+      { balance_type: 'CLBD', balance_amount: { amount: '3000.00', currency: 'PLN' } },
+      { balance_type: 'CLAV', balance_amount: { amount: '2680.00', currency: 'PLN' } },
+    ]);
+    expect(pickedAvailable?.amount).toBe(2680);
+
+    // Strips overdraft credit_limit when credit_limit_included === true so own available money is returned
+    const pickedWithOverdraft = selectPrimaryBalance([
+      { balance_type: 'CLBD', balance_amount: { amount: '3000.00', currency: 'PLN' } },
+      {
+        balance_type: 'ITAV',
+        balance_amount: { amount: '7680.00', currency: 'PLN' },
+        credit_limit_included: true,
+        credit_limit: { amount: '5000.00', currency: 'PLN' },
+      },
+    ]);
+    expect(pickedWithOverdraft?.amount).toBe(2680);
+
+    // Falls back to CLBD when bank only returns booked balance
+    const pickedFallbackBooked = selectPrimaryBalance([
+      { balance_type: 'CLBD', balance_amount: { amount: '1420.50', currency: 'PLN' } },
+    ]);
+    expect(pickedFallbackBooked?.amount).toBe(1420.5);
 
     // Verify 179d -> 89d fallback and ConsentExpiredError on 401
     let authCalls = 0;

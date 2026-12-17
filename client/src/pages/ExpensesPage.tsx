@@ -995,7 +995,7 @@ export function ExpensesPage() {
                   )}
                 {pkoStatus?.latestBalance != null && (
                   <span>
-                    Cached Balance:{' '}
+                    Available Balance:{' '}
                     <strong className="text-[var(--text-primary)]">
                       <MoneyValue amount={pkoStatus.latestBalance} currency="PLN" />
                     </strong>

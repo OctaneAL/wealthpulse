@@ -2,7 +2,10 @@ import React, { useMemo } from 'react';
 import { CalendarDays, ChevronLeft, ChevronRight, Sparkles, X } from 'lucide-react';
 import { formatMoney } from '@shared/fx';
 import type { ExpenseMonthOption } from '@shared/pko';
-import { computeMonthlySpendHeatmap } from '@shared/spendingIntelligence';
+import {
+  computeMonthlySpendHeatmap,
+  type HeatmapIntensity,
+} from '@shared/spendingIntelligence';
 import type { Currency, PkoTransaction } from '@shared/schemas';
 import { useWealth } from '../../context/WealthContext';
 import { cn } from '../../lib/utils';
@@ -10,12 +13,31 @@ import { Badge, Card } from '../ui/primitives';
 
 const WEEKDAYS_MON_FIRST = ['Mon', 'Tue', 'Wed', 'Thu', 'Fri', 'Sat', 'Sun'] as const;
 
-const INTENSITY_CLASSES: Record<0 | 1 | 2 | 3 | 4, string> = {
-  0: 'bg-emerald-500/10 border-emerald-500/25 text-emerald-400 hover:border-emerald-400',
-  1: 'bg-amber-500/12 border-amber-500/25 text-[var(--text-primary)] hover:border-amber-400',
-  2: 'bg-orange-500/22 border-orange-500/35 text-[var(--text-primary)] hover:border-orange-400',
-  3: 'bg-orange-500/38 border-orange-500/50 text-[var(--text-primary)] hover:border-orange-300',
-  4: 'bg-orange-500/60 border-orange-400/75 text-white hover:brightness-110',
+/**
+ * Perceptual 6-stop spending color gamma:
+ * 0 (Zero-spend)  -> Crisp Emerald
+ * 1 (Micro/1..25) -> Soft Mint/Teal (stays in calm green-teal family — no abrupt jump to warning yellow!)
+ * 2 (Light)       -> Calm Sky/Cyan
+ * 3 (Typical)     -> Soft Warm Amber
+ * 4 (High)        -> Vibrant Orange
+ * 5 (Major Spike) -> Coral Rose
+ */
+const INTENSITY_CLASSES: Record<HeatmapIntensity, string> = {
+  0: 'bg-emerald-500/18 border-emerald-500/40 text-emerald-700 dark:text-emerald-300 hover:border-emerald-400',
+  1: 'bg-emerald-500/8 border-teal-500/28 text-teal-700 dark:text-teal-300 hover:border-teal-400',
+  2: 'bg-sky-500/12 border-sky-500/28 text-sky-800 dark:text-sky-200 hover:border-sky-400',
+  3: 'bg-amber-500/15 border-amber-500/32 text-amber-800 dark:text-amber-200 hover:border-amber-400',
+  4: 'bg-orange-500/26 border-orange-500/45 text-orange-900 dark:text-orange-100 hover:border-orange-300',
+  5: 'bg-rose-500/32 border-rose-400/55 text-rose-950 dark:text-rose-100 hover:border-rose-300',
+};
+
+const INTENSITY_LABELS: Record<HeatmapIntensity, string> = {
+  0: 'Zero-spend day',
+  1: 'Minimal spend',
+  2: 'Light spend',
+  3: 'Typical spend',
+  4: 'High spend',
+  5: 'Major spend',
 };
 
 interface SpendCalendarHeatmapProps {
@@ -162,8 +184,8 @@ export function SpendCalendarHeatmap({
                   isUntracked
                     ? `${cell.date} (outside synced window)`
                     : cell.isZeroSpendDay
-                      ? `${cell.date}: 0.00 spend (Zero-spend day!)`
-                      : `${cell.date}: ${fmt(spendDisplay)} net spend (${cell.txCount} tx)`
+                      ? `${cell.date}: 0.00 spend (Zero-spend day)`
+                      : `${cell.date}: ${fmt(spendDisplay)} net spend · ${INTENSITY_LABELS[cell.intensity]} (${cell.txCount} tx)`
                 }
                 className={cn(
                   'h-11 rounded-lg border p-1 flex flex-col items-center justify-between text-center transition-all tabular-nums',
@@ -197,17 +219,44 @@ export function SpendCalendarHeatmap({
       </div>
 
       {/* Legend Footer */}
-      <div className="pt-2 border-t border-[var(--border-subtle)] flex flex-wrap items-center justify-between gap-2 text-[11px] text-[var(--text-muted)] tabular-nums">
+      <div
+        className="pt-2 border-t border-[var(--border-subtle)] flex flex-wrap items-center justify-between gap-2 text-[11px] text-[var(--text-muted)] tabular-nums"
+        title={
+          privacyBlur
+            ? 'Gamma scale anchored to your historical median active daily spend'
+            : `Calibrated to your typical active spend day (~${fmt(toDisplayAmount(heatmap.typicalDailySpendPln))})`
+        }
+      >
         <span>
           Tracked: {heatmap.trackedDaysCount}d ({heatmap.zeroSpendDaysCount} zero-spend)
         </span>
-        <div className="flex items-center gap-1.5">
-          <span>0</span>
-          <span className="w-3 h-3 rounded-xs bg-emerald-500/20 border border-emerald-500/35" />
-          <span className="w-3 h-3 rounded-xs bg-amber-500/18 border border-amber-500/35" />
-          <span className="w-3 h-3 rounded-xs bg-orange-500/30 border border-orange-500/45" />
-          <span className="w-3 h-3 rounded-xs bg-orange-500/60 border border-orange-400/75" />
-          <span>Peak</span>
+        <div className="flex items-center gap-1">
+          <span className="mr-0.5">0</span>
+          <span
+            className="w-3 h-3 rounded-xs bg-emerald-500/22 border border-emerald-500/45"
+            title="Zero spend (0)"
+          />
+          <span
+            className="w-3 h-3 rounded-xs bg-emerald-500/10 border border-teal-500/35"
+            title="Minimal / micro spend"
+          />
+          <span
+            className="w-3 h-3 rounded-xs bg-sky-500/16 border border-sky-500/35"
+            title="Light spend"
+          />
+          <span
+            className="w-3 h-3 rounded-xs bg-amber-500/20 border border-amber-500/40"
+            title="Typical spend"
+          />
+          <span
+            className="w-3 h-3 rounded-xs bg-orange-500/30 border border-orange-500/50"
+            title="High spend"
+          />
+          <span
+            className="w-3 h-3 rounded-xs bg-rose-500/38 border border-rose-400/60"
+            title="Major spike"
+          />
+          <span className="ml-0.5">High</span>
         </div>
       </div>
     </Card>

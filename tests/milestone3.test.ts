@@ -115,6 +115,49 @@ describe('Milestone 3 — Monthly Pace ("Burn Curve") Math', () => {
     expect(day11.actualCumulativePln).toBeNull();
     expect(day11.projectedCumulativePln).toBe(440);
   });
+
+  it('never drops backwards after day 25 when a large refund or roommate split arrives late in a prior month, and supports 3M / 6M / All lookbacks', () => {
+    const txs: PkoTransaction[] = [
+      // 7 prior months (May..Nov 2026)
+      makeTx({ bookingDate: '2026-05-03', amount: 1000 }),
+      makeTx({ bookingDate: '2026-06-03', amount: 1000 }),
+      makeTx({ bookingDate: '2026-07-03', amount: 1000 }),
+      makeTx({ bookingDate: '2026-08-03', amount: 1000 }),
+      makeTx({ bookingDate: '2026-09-03', amount: 1000 }),
+      makeTx({ bookingDate: '2026-10-03', amount: 1000 }),
+      // Nov 2026: Paid 3,800 PLN rent on Nov 5, groceries 200 PLN on Nov 15,
+      // then received +1,900 PLN roommate rent-split offset on Nov 26!
+      makeTx({ bookingDate: '2026-11-05', amount: 3800, category: 'Housing & Utilities' }),
+      makeTx({ bookingDate: '2026-11-15', amount: 200, category: 'Groceries' }),
+      makeTx({
+        bookingDate: '2026-11-26',
+        amount: 1900,
+        direction: 'offset',
+        category: 'Housing & Utilities',
+      }),
+      // Dec 2026
+      makeTx({ bookingDate: '2026-12-04', amount: 500 }),
+    ];
+
+    const curve6m = computeMonthlyBurnCurve(txs, '2026-12', '2026-12-17');
+    const curve3m = computeMonthlyBurnCurve(txs, '2026-12', '2026-12-17', 3);
+    const curveAll = computeMonthlyBurnCurve(txs, '2026-12', '2026-12-17', 'all');
+
+    // Default lookback is 6 prior months (Jun..Nov)
+    expect(curve6m.priorMonthsUsed).toHaveLength(6);
+    expect(curve3m.priorMonthsUsed).toEqual(['2026-09', '2026-10', '2026-11']);
+    expect(curveAll.priorMonthsUsed).toHaveLength(7);
+
+    // Historical average curve MUST be strictly monotonically non-decreasing across all 31 days (no drop on Day 26!)
+    for (let i = 1; i < curve3m.points.length; i++) {
+      const prev = curve3m.points[i - 1].historicalAvgCumulativePln!;
+      const curr = curve3m.points[i].historicalAvgCumulativePln!;
+      expect(curr).toBeGreaterThanOrEqual(prev);
+    }
+
+    // End-of-month historical average still equals exact net total: (1000 + 1000 + (4000 - 1900)) / 3 = 4100 / 3 = 1366.67
+    expect(curve3m.historicalEndOfMonthAvgPln).toBe(1366.67);
+  });
 });
 
 describe('Milestone 3 — Recurring & Subscriptions Detector + Top Merchants', () => {
@@ -260,6 +303,19 @@ describe('Milestone 3 — Heatmap, Adaptive Cashflow & Category Stacked Monthly 
     expect(stacked.rows[0].byCategoryPln['Groceries']).toBe(120);
     expect(stacked.rows[0].byCategoryPln['Dining & Coffee']).toBe(50);
     expect(stacked.rows[0].totalNetSpendingPln).toBe(170);
+
+    // 6-stop heatmap gamma: 1 PLN and 12 PLN micro-spends stay at intensity 1 (calm green-teal), NOT high/peak!
+    const microHeatmap = computeMonthlySpendHeatmap(
+      [
+        makeTx({ bookingDate: '2026-12-01', amount: 1, category: 'Transport & Fuel' }),
+        makeTx({ bookingDate: '2026-12-02', amount: 12, category: 'Dining & Coffee' }),
+      ],
+      '2026-12',
+      '2026-12-03'
+    );
+    expect(microHeatmap.cells[0].intensity).toBe(1); // Dec 1 (1 PLN) -> Minimal teal
+    expect(microHeatmap.cells[1].intensity).toBe(1); // Dec 2 (12 PLN) -> Minimal teal
+    expect(microHeatmap.cells[2].intensity).toBe(0); // Dec 3 (0 PLN) -> Zero emerald
   });
 });
 

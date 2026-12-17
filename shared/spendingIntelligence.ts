@@ -33,6 +33,8 @@ function pad2(n: number): string {
 // 1. Monthly Pace ("Burn Curve") Chart Math
 // ============================================================================
 
+export type BurnLookbackWindow = 3 | 6 | 'all';
+
 export interface BurnCurveDayPoint {
   day: number; // 1..31
   date: string; // 'YYYY-MM-DD'
@@ -54,45 +56,106 @@ export interface MonthlyBurnCurveResult {
   daysInMonth: number;
   cutoffDay: number;
   isInProgressMonth: boolean;
+  lookbackWindow: BurnLookbackWindow;
   currentCumulativePln: number;
   projectedEndOfMonthPln: number;
   historicalComparisonAtCutoffPln: number | null;
   historicalEndOfMonthAvgPln: number | null;
   paceDeltaPln: number | null; // negative = below usual spend (good), positive = ahead of usual spend
   paceStatus: BurnPaceStatus;
-  priorMonthsUsed: string[]; // e.g. ['2026-09', '2026-10', '2026-11']
+  priorMonthsUsed: string[]; // e.g. ['2026-06', ..., '2026-11']
   points: BurnCurveDayPoint[];
 }
 
-function buildDailyNetSpendArrayForMonth(
+/**
+ * Builds a monotonically non-negative daily net spend array (`1..maxActiveDay`) for a month.
+ *
+ * Why carry-back normalization is essential:
+ * If you pay a 2,000 PLN bill on Day 5 and receive a 1,000 PLN refund or roommate split (`direction === 'offset'`)
+ * on Day 26, raw daily subtraction (`expense - offset`) makes Day 26 equal `-1,000 PLN`, causing cumulative
+ * spending curves to artificially drop backwards late in the month.
+ *
+ * By netting same-day offsets first and carrying any excess daily offset (`offset > expense`) proportionally
+ * back into prior spend days `1..d-1` (with forward fallback `d+1..maxActiveDay` for pre-reimbursements, floored at 0):
+ * 1. Every day has `daily[d] >= 0`, guaranteeing strictly non-decreasing cumulative Burn Curves.
+ * 2. Month-end cumulative spend still equals exact Real Net Spending (`max(0, Gross - Offsets)`).
+ */
+function buildMonotonicDailyNetSpendForMonth(
   txs: readonly Pick<
     PkoTransaction,
     'bookingDate' | 'amount' | 'direction' | 'isExcluded'
   >[],
   monthKey: string,
-  daysInMonth: number
+  daysInMonth: number,
+  maxActiveDay: number = daysInMonth
 ): number[] {
-  const daily = new Array<number>(daysInMonth + 1).fill(0);
+  const gross = new Array<number>(daysInMonth + 1).fill(0);
+  const offsets = new Array<number>(daysInMonth + 1).fill(0);
+
   for (const tx of txs) {
     if (tx.isExcluded || tx.direction === 'transfer') continue;
     if (!tx.bookingDate.startsWith(monthKey)) continue;
     const day = Number(tx.bookingDate.slice(8, 10));
-    if (!Number.isInteger(day) || day < 1 || day > daysInMonth) continue;
+    if (!Number.isInteger(day) || day < 1 || day > maxActiveDay) continue;
 
     const amt = Math.abs(Number(tx.amount) || 0);
     if (tx.direction === 'expense') {
-      daily[day] += amt;
+      gross[day] += amt;
     } else if (tx.direction === 'offset') {
-      daily[day] -= amt;
+      offsets[day] += amt;
     }
   }
-  return daily;
+
+  const net = new Array<number>(daysInMonth + 1).fill(0);
+  const excessOffsets = new Array<number>(daysInMonth + 1).fill(0);
+
+  for (let d = 1; d <= maxActiveDay; d++) {
+    if (gross[d] >= offsets[d]) {
+      net[d] = gross[d] - offsets[d];
+    } else {
+      net[d] = 0;
+      excessOffsets[d] = offsets[d] - gross[d];
+    }
+  }
+
+  for (let d = 1; d <= maxActiveDay; d++) {
+    let rem = excessOffsets[d];
+    if (rem <= 0) continue;
+
+    // 1. Carry excess refund/split back proportionally across prior spend days 1..d-1
+    let priorSum = 0;
+    for (let k = 1; k < d; k++) priorSum += net[k];
+    if (priorSum > 0) {
+      const absorb = Math.min(priorSum, rem);
+      const scale = (priorSum - absorb) / priorSum;
+      for (let k = 1; k < d; k++) {
+        net[k] *= scale;
+      }
+      rem -= absorb;
+    }
+
+    // 2. If pre-reimbursed before the expense settled, absorb across d+1..maxActiveDay
+    if (rem > 0) {
+      let futureSum = 0;
+      for (let k = d + 1; k <= maxActiveDay; k++) futureSum += net[k];
+      if (futureSum > 0) {
+        const absorb = Math.min(futureSum, rem);
+        const scale = (futureSum - absorb) / futureSum;
+        for (let k = d + 1; k <= maxActiveDay; k++) {
+          net[k] *= scale;
+        }
+        rem -= absorb;
+      }
+    }
+  }
+
+  return net;
 }
 
 /**
  * Computes the Day 1..31 cumulative "Burn Curve" for `targetMonthKey`,
  * a linear end-of-month projection (when the month is still in progress),
- * and the Rolling 3-Month Historical Average cumulative curve by day-of-month.
+ * and the Rolling Historical Average cumulative curve (`6M` default, or `3M` / `'all'`) by day-of-month.
  */
 export function computeMonthlyBurnCurve(
   allTransactions: readonly Pick<
@@ -100,7 +163,8 @@ export function computeMonthlyBurnCurve(
     'bookingDate' | 'amount' | 'direction' | 'isExcluded'
   >[],
   targetMonthKey: string,
-  todayStr: string
+  todayStr: string,
+  lookbackWindow: BurnLookbackWindow = 6
 ): MonthlyBurnCurveResult {
   const available = extractAvailableExpensePeriods(allTransactions);
   const year = Number(targetMonthKey.slice(0, 4));
@@ -124,13 +188,14 @@ export function computeMonthlyBurnCurve(
     ? Math.min(daysInMonth, Math.max(1, todayDay, maxTxDayInTarget))
     : daysInMonth;
 
-  const targetDaily = buildDailyNetSpendArrayForMonth(
+  const targetDaily = buildMonotonicDailyNetSpendForMonth(
     allTransactions,
     targetMonthKey,
-    daysInMonth
+    daysInMonth,
+    cutoffDay
   );
 
-  // Select up to 3 prior months with data before targetMonthKey
+  // Select eligible prior months with data before targetMonthKey
   let priorMonthOptions = available.months
     .filter((m) => m.key < targetMonthKey)
     .map((m) => m.key);
@@ -146,13 +211,21 @@ export function computeMonthlyBurnCurve(
     priorMonthOptions = priorMonthOptions.slice(1);
   }
 
-  const priorMonthsUsed = priorMonthOptions.slice(-3);
+  const priorMonthsUsed =
+    lookbackWindow === 'all'
+      ? priorMonthOptions
+      : priorMonthOptions.slice(-lookbackWindow);
 
   const priorCumulativeCurves: number[][] = priorMonthsUsed.map((mKey) => {
     const pYear = Number(mKey.slice(0, 4));
     const pMonth = Number(mKey.slice(5, 7));
     const pDays = lastDayNumOfMonth(pYear, pMonth);
-    const pDaily = buildDailyNetSpendArrayForMonth(allTransactions, mKey, pDays);
+    const pDaily = buildMonotonicDailyNetSpendForMonth(
+      allTransactions,
+      mKey,
+      pDays,
+      pDays
+    );
     const cum = new Array<number>(pDays + 1).fill(0);
     let run = 0;
     for (let d = 1; d <= pDays; d++) {
@@ -252,6 +325,7 @@ export function computeMonthlyBurnCurve(
     daysInMonth,
     cutoffDay,
     isInProgressMonth,
+    lookbackWindow,
     currentCumulativePln,
     projectedEndOfMonthPln,
     historicalComparisonAtCutoffPln,
@@ -473,6 +547,8 @@ export function computeCategoryStackedMonthlySeries(
 // 3. Daily Spend Calendar Heatmap (Mon–Sun Grid + Zero-Spend Days)
 // ============================================================================
 
+export type HeatmapIntensity = 0 | 1 | 2 | 3 | 4 | 5;
+
 export interface CalendarHeatmapDayCell {
   date: string; // 'YYYY-MM-DD'
   dayOfMonth: number; // 1..31
@@ -485,7 +561,7 @@ export interface CalendarHeatmapDayCell {
   isFuture: boolean;
   isBeforeHistory: boolean;
   isZeroSpendDay: boolean;
-  intensity: 0 | 1 | 2 | 3 | 4;
+  intensity: HeatmapIntensity;
 }
 
 export interface MonthlySpendHeatmapResult {
@@ -495,6 +571,7 @@ export interface MonthlySpendHeatmapResult {
   leadingEmptyCells: number; // 0..6 before day 1 (Monday-first)
   zeroSpendDaysCount: number;
   trackedDaysCount: number;
+  typicalDailySpendPln: number;
   maxDailySpendPln: number;
   cells: CalendarHeatmapDayCell[];
 }
@@ -513,13 +590,44 @@ export function computeMonthlySpendHeatmap(
   const monthLabel = formatDisplayDate(`${monthKey}-01`, 'monthYear');
 
   let minLedgerDate: string | null = null;
+  const globalDailyNet = new Map<string, number>();
+
   for (const tx of allTransactions) {
-    if (isValidDateString(tx.bookingDate)) {
-      if (!minLedgerDate || tx.bookingDate < minLedgerDate) {
-        minLedgerDate = tx.bookingDate;
-      }
+    if (!isValidDateString(tx.bookingDate)) continue;
+    if (!minLedgerDate || tx.bookingDate < minLedgerDate) {
+      minLedgerDate = tx.bookingDate;
+    }
+    if (tx.isExcluded || tx.direction === 'transfer') continue;
+    const amt = Math.abs(Number(tx.amount) || 0);
+    if (tx.direction === 'expense') {
+      globalDailyNet.set(tx.bookingDate, (globalDailyNet.get(tx.bookingDate) ?? 0) + amt);
+    } else if (tx.direction === 'offset') {
+      globalDailyNet.set(tx.bookingDate, (globalDailyNet.get(tx.bookingDate) ?? 0) - amt);
     }
   }
+
+  // Compute robust historical median of positive spend days (floored at 60 PLN so micro-purchases
+  // like 1–25 PLN always stay in the calm teal/minimal band even in sparse/early months)
+  const globalPositiveDays = Array.from(globalDailyNet.values())
+    .map((v) => Number(v.toFixed(2)))
+    .filter((v) => v > 0.005)
+    .sort((a, b) => a - b);
+
+  let historicalMedian = 90;
+  if (globalPositiveDays.length > 0) {
+    const mid = Math.floor(globalPositiveDays.length / 2);
+    historicalMedian =
+      globalPositiveDays.length % 2 === 0
+        ? (globalPositiveDays[mid - 1] + globalPositiveDays[mid]) / 2
+        : globalPositiveDays[mid];
+  }
+  const typicalDailySpendPln = Math.max(60, Number(historicalMedian.toFixed(2)));
+
+  // Gamma-proportioned thresholds around typical active daily spend
+  const t1Minimal = Math.max(25, typicalDailySpendPln * 0.32); // e.g. <= ~25–30 PLN (coffee / ticket)
+  const t2Light = Math.max(65, typicalDailySpendPln * 0.85); // e.g. <= ~75 PLN
+  const t3Moderate = Math.max(135, typicalDailySpendPln * 1.65); // e.g. <= ~150 PLN
+  const t4High = Math.max(270, typicalDailySpendPln * 3.0); // e.g. <= ~270 PLN (> t4 = major spike)
 
   const perDay = new Map<
     number,
@@ -553,26 +661,12 @@ export function computeMonthlySpendHeatmap(
   const firstUtcDay = new Date(Date.UTC(year, month - 1, 1, 12, 0, 0)).getUTCDay();
   const leadingEmptyCells = (firstUtcDay + 6) % 7;
 
-  const positiveSpends: number[] = [];
+  let maxDailySpendPln = 0;
   for (let d = 1; d <= daysInMonth; d++) {
     const b = perDay.get(d)!;
     const net = Math.max(0, Number((b.gross - b.offset).toFixed(2)));
-    if (net > 0) positiveSpends.push(net);
+    if (net > maxDailySpendPln) maxDailySpendPln = net;
   }
-  const sortedSpends = [...positiveSpends].sort((a, b) => a - b);
-  const maxDailySpendPln = sortedSpends[sortedSpends.length - 1] ?? 0;
-
-  const quantile = (q: number) => {
-    if (sortedSpends.length === 0) return 0;
-    const idx = Math.min(
-      sortedSpends.length - 1,
-      Math.floor(sortedSpends.length * q)
-    );
-    return sortedSpends[idx];
-  };
-  const q25 = quantile(0.25);
-  const q50 = quantile(0.5);
-  const q75 = quantile(0.75);
 
   let zeroSpendDaysCount = 0;
   let trackedDaysCount = 0;
@@ -598,12 +692,13 @@ export function computeMonthlySpendHeatmap(
       if (isZeroSpendDay) zeroSpendDaysCount++;
     }
 
-    let intensity: 0 | 1 | 2 | 3 | 4 = 0;
+    let intensity: HeatmapIntensity = 0;
     if (netSpendPln > 0.005) {
-      if (netSpendPln <= q25) intensity = 1;
-      else if (netSpendPln <= q50) intensity = 2;
-      else if (netSpendPln <= q75) intensity = 3;
-      else intensity = 4;
+      if (netSpendPln <= t1Minimal) intensity = 1;
+      else if (netSpendPln <= t2Light) intensity = 2;
+      else if (netSpendPln <= t3Moderate) intensity = 3;
+      else if (netSpendPln <= t4High) intensity = 4;
+      else intensity = 5;
     }
 
     cells.push({
@@ -629,6 +724,7 @@ export function computeMonthlySpendHeatmap(
     leadingEmptyCells,
     zeroSpendDaysCount,
     trackedDaysCount,
+    typicalDailySpendPln,
     maxDailySpendPln,
     cells,
   };
@@ -654,6 +750,7 @@ export interface LiquidRunwayResult {
 /**
  * Computes Liquid Runway (`Liquid Pillar Total ÷ Trailing Avg Monthly Real Net Spending`)
  * when at least 30 days of PKO expense history exist.
+ * Defaults to a 180-day (6-month) trailing window to smooth out irregular quarterly/one-off expenses.
  */
 export function computeLiquidRunway(params: {
   liquidPillarBase: number;
@@ -664,6 +761,7 @@ export function computeLiquidRunway(params: {
     'bookingDate' | 'amount' | 'direction' | 'isExcluded'
   >[];
   todayStr: string;
+  maxLookbackDays?: number;
 }): LiquidRunwayResult {
   const {
     liquidPillarBase,
@@ -671,6 +769,7 @@ export function computeLiquidRunway(params: {
     latestRates,
     pkoTransactions,
     todayStr,
+    maxLookbackDays = 180,
   } = params;
 
   let minDate: string | null = null;
@@ -720,8 +819,11 @@ export function computeLiquidRunway(params: {
     };
   }
 
-  const ninetyDayCutoff = addDaysToDateString(windowEnd, -89);
-  const windowStart = ninetyDayCutoff > minDate ? ninetyDayCutoff : minDate;
+  const lookbackCutoff = addDaysToDateString(
+    windowEnd,
+    -(Math.max(30, maxLookbackDays) - 1)
+  );
+  const windowStart = lookbackCutoff > minDate ? lookbackCutoff : minDate;
   const windowDays = Math.max(30, diffCalendarDays(windowStart, windowEnd) + 1);
 
   let grossExpensePln = 0;

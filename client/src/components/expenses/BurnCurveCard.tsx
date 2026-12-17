@@ -1,4 +1,4 @@
-import React, { useMemo } from 'react';
+import React, { useMemo, useState } from 'react';
 import {
   Area,
   ComposedChart,
@@ -12,10 +12,20 @@ import {
 import { Flame, TrendingDown, TrendingUp } from 'lucide-react';
 import { formatMoney } from '@shared/fx';
 import type { ExpenseMonthOption } from '@shared/pko';
-import { computeMonthlyBurnCurve } from '@shared/spendingIntelligence';
+import {
+  computeMonthlyBurnCurve,
+  type BurnLookbackWindow,
+} from '@shared/spendingIntelligence';
 import type { Currency, PkoTransaction } from '@shared/schemas';
 import { useWealth } from '../../context/WealthContext';
+import { cn } from '../../lib/utils';
 import { Badge, Card, MoneyValue } from '../ui/primitives';
+
+const LOOKBACK_OPTIONS: Array<{ value: BurnLookbackWindow; label: string }> = [
+  { value: 3, label: '3M' },
+  { value: 6, label: '6M' },
+  { value: 'all', label: 'All' },
+];
 
 interface BurnCurveCardProps {
   allTransactions: readonly PkoTransaction[];
@@ -39,10 +49,17 @@ export function BurnCurveCard({
   toDisplayAmount,
 }: BurnCurveCardProps) {
   const { privacyBlur } = useWealth();
+  const [lookbackWindow, setLookbackWindow] = useState<BurnLookbackWindow>(6);
 
   const burnCurve = useMemo(
-    () => computeMonthlyBurnCurve(allTransactions, targetMonthKey, todayStr),
-    [allTransactions, targetMonthKey, todayStr]
+    () =>
+      computeMonthlyBurnCurve(
+        allTransactions,
+        targetMonthKey,
+        todayStr,
+        lookbackWindow
+      ),
+    [allTransactions, lookbackWindow, targetMonthKey, todayStr]
   );
 
   const chartData = useMemo(
@@ -105,7 +122,9 @@ export function BurnCurveCard({
               </Badge>
             )}
             {burnCurve.paceStatus === 'on_track' && (
-              <Badge tone="sky">On track with 3M usual pace</Badge>
+              <Badge tone="sky">
+                On track with {burnCurve.priorMonthsUsed.length}M usual pace
+              </Badge>
             )}
             {burnCurve.paceStatus === 'no_history' && (
               <Badge tone="neutral">No prior month baseline yet</Badge>
@@ -131,7 +150,7 @@ export function BurnCurveCard({
           </p>
         </div>
 
-        <div className="flex flex-wrap items-center gap-3">
+        <div className="flex flex-wrap items-center gap-2.5">
           <div className="hidden sm:flex items-center gap-3 text-[11px] text-[var(--text-secondary)]">
             <span className="inline-flex items-center gap-1.5">
               <span className="w-3 h-0.5 bg-[#f97316]" />
@@ -149,6 +168,28 @@ export function BurnCurveCard({
                 {burnCurve.priorMonthsUsed.length}M Avg
               </span>
             )}
+          </div>
+
+          {/* Historical Baseline Window Selector (3M | 6M | All) */}
+          <div
+            className="inline-flex items-center gap-0.5 p-0.5 rounded-lg bg-[var(--bg-elevated)] border border-[var(--border-subtle)] text-[11px]"
+            title="Select how many prior months form the historical baseline curve"
+          >
+            {LOOKBACK_OPTIONS.map((opt) => (
+              <button
+                key={String(opt.value)}
+                type="button"
+                onClick={() => setLookbackWindow(opt.value)}
+                className={cn(
+                  'px-2 py-0.5 rounded-md font-medium transition-colors cursor-pointer tabular-nums',
+                  lookbackWindow === opt.value
+                    ? 'bg-[var(--bg-surface)] text-[var(--text-primary)] shadow-xs'
+                    : 'text-[var(--text-muted)] hover:text-[var(--text-primary)]'
+                )}
+              >
+                {opt.label}
+              </button>
+            ))}
           </div>
 
           {showMonthPicker && availableMonths.length > 1 && onSelectMonthKey && (

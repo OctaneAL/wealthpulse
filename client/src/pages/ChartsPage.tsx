@@ -335,7 +335,7 @@ export function ChartsPage() {
                 )}
               </div>
               <p className="text-[11px] text-[var(--text-muted)] mt-0.5">
-                Liquid Pillar ÷ Trailing {liquidRunway.hasEnoughHistory ? `${liquidRunway.windowDays}d` : '90d'} Avg Monthly Real Net Spending
+                Liquid Pillar ÷ Trailing {liquidRunway.hasEnoughHistory ? `${liquidRunway.windowDays}d` : '180d'} Avg Monthly Real Net Spending
               </p>
             </div>
           </div>

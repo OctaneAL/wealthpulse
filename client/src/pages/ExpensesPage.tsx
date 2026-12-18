@@ -36,6 +36,7 @@ import { formatDisplayDate, getTodayInTimeZone } from '@shared/dates';
 import { convertCurrency, formatMoney } from '@shared/fx';
 import {
   CATEGORY_COLORS,
+  cleanPkoRemittanceAndMerchant,
   computeCategoryBreakdown,
   computeExpenseCashflowKpis,
   computeExpenseTimelineWindow,
@@ -111,6 +112,7 @@ const RULE_DIRECTION_OPTIONS: Array<{ value: '' | ExpenseDirection; label: strin
 
 interface PendingRulePrompt {
   merchantPattern: string;
+  cleanMerchantName?: string | null;
   category: ExpenseCategory;
   direction: ExpenseDirection;
   isExcluded: boolean;
@@ -630,6 +632,71 @@ export function ExpensesPage() {
     }
   };
 
+  const buildRulePromptForTx = (
+    prevTx: PkoTransaction,
+    updatedTx: PkoTransaction,
+    wasExplicitRename: boolean
+  ): PendingRulePrompt | null => {
+    const cleanLabel = updatedTx.merchantName.trim();
+    if (cleanLabel.length < 2 || isPaymentGatewayName(cleanLabel)) {
+      return null;
+    }
+
+    const rawDerived = cleanPkoRemittanceAndMerchant(
+      updatedTx.rawRemittance,
+      updatedTx.rawCounterparty
+    ).merchantName.trim();
+    const rawHaystack = [
+      rawDerived,
+      updatedTx.rawCounterparty ?? '',
+      updatedTx.rawRemittance ?? '',
+    ]
+      .join(' ')
+      .toLowerCase();
+
+    const canUseRawDerived =
+      rawDerived.length >= 2 &&
+      rawDerived !== 'PKO Transaction' &&
+      rawDerived !== 'Unknown Merchant' &&
+      !isPaymentGatewayName(rawDerived);
+
+    let matchPattern = cleanLabel;
+    if (wasExplicitRename) {
+      const prevClean = prevTx.merchantName.trim();
+      if (
+        prevClean.length >= 2 &&
+        prevClean !== 'PKO Transaction' &&
+        prevClean !== 'Unknown Merchant' &&
+        !isPaymentGatewayName(prevClean) &&
+        rawHaystack.includes(prevClean.toLowerCase())
+      ) {
+        matchPattern = prevClean;
+      } else if (canUseRawDerived) {
+        matchPattern = rawDerived;
+      } else if (prevClean.length >= 2 && !isPaymentGatewayName(prevClean)) {
+        matchPattern = prevClean;
+      }
+    } else if (
+      prevTx.isManualOverride &&
+      !rawHaystack.includes(cleanLabel.toLowerCase()) &&
+      canUseRawDerived
+    ) {
+      matchPattern = rawDerived;
+    }
+
+    if (matchPattern.length < 2 || isPaymentGatewayName(matchPattern)) {
+      return null;
+    }
+
+    return {
+      merchantPattern: matchPattern,
+      cleanMerchantName: cleanLabel,
+      category: updatedTx.category,
+      direction: updatedTx.direction,
+      isExcluded: updatedTx.isExcluded,
+    };
+  };
+
   const handlePatchTransaction = async (
     tx: PkoTransaction,
     patch: {
@@ -646,17 +713,11 @@ export function ExpensesPage() {
       const updated = await api.updatePkoTransaction(tx.id, patch);
       setTransactions((prev) => prev.map((r) => (r.id === updated.id ? updated : r)));
 
-      if (
-        offerRule &&
-        updated.merchantName.trim().length >= 2 &&
-        !isPaymentGatewayName(updated.merchantName)
-      ) {
-        setRulePrompt({
-          merchantPattern: updated.merchantName.trim(),
-          category: updated.category,
-          direction: updated.direction,
-          isExcluded: updated.isExcluded,
-        });
+      if (offerRule) {
+        const prompt = buildRulePromptForTx(tx, updated, patch.merchantName !== undefined);
+        if (prompt) {
+          setRulePrompt(prompt);
+        }
       }
     } catch (err) {
       pushToast(err instanceof Error ? err.message : 'Failed to update transaction', 'error');
@@ -842,12 +903,19 @@ export function ExpensesPage() {
     if (!rulePrompt) return;
     setApplyingRulePrompt(true);
     try {
+      const ruleDirection: ExpenseDirection | null =
+        rulePrompt.isExcluded || rulePrompt.direction === 'transfer'
+          ? 'transfer'
+          : rulePrompt.category === 'Salary & Income' || rulePrompt.direction === 'income'
+            ? 'income'
+            : null;
+
       const res = await api.createPkoRule({
         matchPattern: rulePrompt.merchantPattern,
         category: rulePrompt.category,
-        direction: rulePrompt.direction,
+        direction: ruleDirection,
         isExcluded: rulePrompt.isExcluded,
-        cleanMerchantName: rulePrompt.merchantPattern,
+        cleanMerchantName: rulePrompt.cleanMerchantName || rulePrompt.merchantPattern,
       });
       setRulePrompt(null);
       await loadTransactionsAndRules();
@@ -1640,9 +1708,28 @@ export function ExpensesPage() {
                       ))}
                     </Pie>
                     <Tooltip
-                      formatter={(val: number) =>
-                        privacyBlur ? '•••' : formatMoney(val, displayCurrency)
-                      }
+                      content={({ active, payload }) => {
+                        if (!active || !payload || payload.length === 0) return null;
+                        const item = payload[0].payload as {
+                          name: string;
+                          value: number;
+                          color: string;
+                        };
+                        return (
+                          <div className="wp-card px-3 py-2 text-xs shadow-xl space-y-0.5">
+                            <div className="flex items-center gap-2 font-semibold text-[var(--text-primary)]">
+                              <span
+                                className="w-2 h-2 rounded-full shrink-0"
+                                style={{ backgroundColor: item.color }}
+                              />
+                              <span>{item.name}</span>
+                            </div>
+                            <div className="font-mono-num text-[var(--text-secondary)]">
+                              <MoneyValue amount={item.value} currency={displayCurrency} />
+                            </div>
+                          </div>
+                        );
+                      }}
                     />
                   </PieChart>
                 </ResponsiveContainer>
@@ -1762,7 +1849,18 @@ export function ExpensesPage() {
             <span>
               Always apply{' '}
               <strong className="text-[var(--text-primary)]">{rulePrompt.category}</strong> (
-              {formatPlainModeLabel(rulePrompt.direction, rulePrompt.isExcluded)}) to{' '}
+              {formatPlainModeLabel(rulePrompt.direction, rulePrompt.isExcluded)})
+              {rulePrompt.cleanMerchantName &&
+              rulePrompt.cleanMerchantName !== rulePrompt.merchantPattern ? (
+                <>
+                  {' '}
+                  &amp; rename to{' '}
+                  <strong className="text-[var(--text-primary)]">
+                    &ldquo;{rulePrompt.cleanMerchantName}&rdquo;
+                  </strong>
+                </>
+              ) : null}{' '}
+              to{' '}
               <strong className="text-[var(--text-primary)]">
                 &ldquo;{rulePrompt.merchantPattern}&rdquo;
               </strong>
@@ -2160,11 +2258,21 @@ export function ExpensesPage() {
                                 />
                                 <button
                                   type="button"
-                                  onClick={() =>
-                                    setExpandedTxId((curr) =>
-                                      curr === tx.id ? null : tx.id
-                                    )
-                                  }
+                                  onClick={() => {
+                                    if (isExpanded) {
+                                      setExpandedTxId(null);
+                                    } else {
+                                      setExpandedTxId(tx.id);
+                                      setNoteDrafts((p) => ({
+                                        ...p,
+                                        [tx.id]: tx.userNote ?? '',
+                                      }));
+                                      setMerchantDrafts((p) => ({
+                                        ...p,
+                                        [tx.id]: tx.merchantName,
+                                      }));
+                                    }
+                                  }}
                                   className="font-semibold text-[var(--text-primary)] hover:underline text-left truncate max-w-[260px] cursor-pointer"
                                 >
                                   {tx.merchantName}
@@ -2583,7 +2691,11 @@ export function ExpensesPage() {
                                     onClick={() =>
                                       void handlePatchTransaction(tx, {
                                         userNote:
-                                          (noteDrafts[tx.id] ?? '').trim() || null,
+                                          (
+                                            noteDrafts[tx.id] ??
+                                            tx.userNote ??
+                                            ''
+                                          ).trim() || null,
                                       })
                                     }
                                   >
@@ -2607,14 +2719,10 @@ export function ExpensesPage() {
                                   <Button
                                     size="sm"
                                     variant="secondary"
-                                    onClick={() =>
-                                      setRulePrompt({
-                                        merchantPattern: tx.merchantName,
-                                        category: tx.category,
-                                        direction: tx.direction,
-                                        isExcluded: tx.isExcluded,
-                                      })
-                                    }
+                                    onClick={() => {
+                                      const prompt = buildRulePromptForTx(tx, tx, false);
+                                      if (prompt) setRulePrompt(prompt);
+                                    }}
                                   >
                                     <Sparkles className="w-3.5 h-3.5 text-[var(--accent-primary)]" />
                                     <span>

@@ -1,4 +1,4 @@
-import React, { useEffect, useMemo, useState } from 'react';
+import React, { useCallback, useEffect, useMemo, useState } from 'react';
 import {
   ArrowLeft,
   ArrowLeftRight,
@@ -107,23 +107,26 @@ export function QuickTriageCard({
 
   const effectiveApplyToAll = applyToMerchant && !isGateway && matchingSiblingCount > 1;
 
-  const triggerChoice = async (patch: {
-    category: ExpenseCategory;
-    direction: ExpenseDirection;
-    isExcluded: boolean;
-  }) => {
-    if (!currentTx || submitting) return;
-    setSubmitting(true);
-    try {
-      await onApplyTriage(
-        currentTx,
-        patch,
-        applyToMerchant && !isGateway && patch.category !== 'Other'
-      );
-    } finally {
-      setSubmitting(false);
-    }
-  };
+  const triggerChoice = useCallback(
+    async (patch: {
+      category: ExpenseCategory;
+      direction: ExpenseDirection;
+      isExcluded: boolean;
+    }) => {
+      if (!currentTx || submitting) return;
+      setSubmitting(true);
+      try {
+        await onApplyTriage(
+          currentTx,
+          patch,
+          applyToMerchant && !isGateway && patch.category !== 'Other'
+        );
+      } finally {
+        setSubmitting(false);
+      }
+    },
+    [applyToMerchant, currentTx, isGateway, onApplyTriage, submitting]
+  );
 
   useEffect(() => {
     if (!currentTx) return;
@@ -201,7 +204,7 @@ export function QuickTriageCard({
 
     window.addEventListener('keydown', onKeyDown);
     return () => window.removeEventListener('keydown', onKeyDown);
-  });
+  }, [currentTx, triggerChoice]);
 
   return (
     <Card className="p-5 space-y-4">

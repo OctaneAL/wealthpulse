@@ -19,6 +19,7 @@ import {
 } from './enableBanking';
 import {
   bulkUpdatePkoTransactions,
+  computeAdaptiveSyncLookbackDays,
   createOrUpdatePkoRuleAndApply,
   ensurePkoSyncStatusRow,
   getPkoStatusResponse,
@@ -46,10 +47,22 @@ export function createPkoCallbackHandler(
     const errorParam = typeof req.query.error === 'string' ? req.query.error : null;
     const errorDesc =
       typeof req.query.error_description === 'string'
-        ? req.query.error_description
-        : errorParam;
+        ? req.query.error_description.slice(0, 240)
+        : errorParam?.slice(0, 120) ?? null;
+
+    const code = typeof req.query.code === 'string' ? req.query.code.trim() : '';
+    const state = typeof req.query.state === 'string' ? req.query.state.trim() : '';
 
     const statusRow = await ensurePkoSyncStatusRow(db);
+
+    if (
+      !state ||
+      !statusRow.pendingAuthState ||
+      !constantTimeStringEqual(state, statusRow.pendingAuthState)
+    ) {
+      res.redirect('/expenses?pko=invalid_state');
+      return;
+    }
 
     if (errorParam) {
       await db
@@ -64,15 +77,7 @@ export function createPkoCallbackHandler(
       return;
     }
 
-    const code = typeof req.query.code === 'string' ? req.query.code.trim() : '';
-    const state = typeof req.query.state === 'string' ? req.query.state.trim() : '';
-
-    if (
-      !code ||
-      !state ||
-      !statusRow.pendingAuthState ||
-      !constantTimeStringEqual(state, statusRow.pendingAuthState)
-    ) {
+    if (!code) {
       res.redirect('/expenses?pko=invalid_state');
       return;
     }
@@ -88,7 +93,9 @@ export function createPkoCallbackHandler(
 
       const finalConsentUntil =
         session.consentValidUntil ?? statusRow.consentValidUntil ?? null;
-      const lookbackDays = isFirstConnect ? 180 : 14;
+      const lookbackDays = isFirstConnect
+        ? 180
+        : computeAdaptiveSyncLookbackDays(statusRow.lastSyncAt, 14);
 
       await db
         .update(pkoSyncStatus)
@@ -102,7 +109,7 @@ export function createPkoCallbackHandler(
           lastSyncStatus: 'ok',
           lastSyncMessage: isFirstConnect
             ? 'Connected PKO Bank Polski — running initial 180-day backfill...'
-            : 'Renewed PKO Bank Polski consent — syncing last 14 days...',
+            : `Renewed PKO Bank Polski consent — syncing last ${lookbackDays} days...`,
         })
         .where(eq(pkoSyncStatus.id, 1));
 
@@ -148,12 +155,12 @@ export function createPkoApiRouter(
       const started = await ebClient.startAuthorization(state, overrideRedirect);
       await ensurePkoSyncStatusRow(db);
 
+      // Do not overwrite consentValidUntil until /auth/callback exchanges a valid authorization code
       await db
         .update(pkoSyncStatus)
         .set({
           pendingAuthState: state,
           aspspName: started.aspspName,
-          consentValidUntil: started.validUntil,
         })
         .where(eq(pkoSyncStatus.id, 1));
 

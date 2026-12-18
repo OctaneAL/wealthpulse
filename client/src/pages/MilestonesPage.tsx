@@ -38,6 +38,7 @@ export function MilestonesPage() {
     accounts,
     baseCurrency,
     fx,
+    privacyBlur,
     createMilestone,
     updateMilestone,
     reorderMilestones,
@@ -192,11 +193,21 @@ export function MilestonesPage() {
             </Badge>
           </div>
 
-          <p className="text-xs font-medium text-[var(--text-primary)] leading-relaxed">
+          <p
+            className={cn(
+              'text-xs font-medium text-[var(--text-primary)] leading-relaxed',
+              privacyBlur && 'privacy-blur'
+            )}
+          >
             {analysis.summary}
           </p>
 
-          <ul className="space-y-1.5 text-xs text-[var(--text-secondary)] list-disc pl-4">
+          <ul
+            className={cn(
+              'space-y-1.5 text-xs text-[var(--text-secondary)] list-disc pl-4',
+              privacyBlur && 'privacy-blur'
+            )}
+          >
             {analysis.insights.map((ins, i) => (
               <li key={i}>{ins}</li>
             ))}

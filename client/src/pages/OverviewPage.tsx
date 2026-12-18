@@ -118,7 +118,7 @@ export function OverviewPage() {
           fx.rates
         );
         const sharePct = netWorth > 0 ? (Math.max(0, baseBalance) / netWorth) * 100 : 0;
-        const staleness = computeAccountStaleness(sortedSnapshots, acc.id);
+        const staleness = computeAccountStaleness(sortedSnapshots, acc.id, todayWarsaw);
         return {
           account: acc,
           nativeBalance,
@@ -136,6 +136,7 @@ export function OverviewPage() {
     latestValuation?.netWorth,
     pillarFilter,
     sortedSnapshots,
+    todayWarsaw,
   ]);
 
   const activeNetDebtsBase = useMemo(

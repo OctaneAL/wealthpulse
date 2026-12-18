@@ -22,6 +22,10 @@ export default defineConfig({
         target: `http://localhost:${process.env.PORT || 8080}`,
         changeOrigin: true,
       },
+      '/auth/callback': {
+        target: `http://localhost:${process.env.PORT || 8080}`,
+        changeOrigin: true,
+      },
     },
   },
   build: {

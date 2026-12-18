@@ -70,17 +70,12 @@ const POLISH_EXPENSE_KEYWORDS: KeywordRule[] = [
         'lidl',
         'żabka',
         'zabka',
-        'dino',
         'auchan',
         'carrefour',
         'kaufland',
         'stokrotka',
         'lewiatan',
-        'netto',
-        'aldi',
         'frisco',
-        'lisek',
-        'jush',
         'barbora',
         'putka',
         'lubaszka',
@@ -104,6 +99,18 @@ const POLISH_EXPENSE_KEYWORDS: KeywordRule[] = [
         'miesny',
       ],
       true
+    ),
+    category: 'Groceries',
+  },
+  {
+    pattern: plWordRegex(['dino', 'aldi', 'lisek', 'jush']),
+    category: 'Groceries',
+  },
+  {
+    // Match Netto supermarket strictly without matching Polish invoice terms ("kwota netto", "wartość netto", "netto: 500")
+    pattern: new RegExp(
+      `(?<!(?:kwota|wartość|wartosc|cena|stawka|razem|suma)\\s+)${PL_LEFT}netto${PL_RIGHT}(?!\\s*[:=]?\\s*\\d)`,
+      'i'
     ),
     category: 'Groceries',
   },
@@ -175,7 +182,7 @@ const POLISH_EXPENSE_KEYWORDS: KeywordRule[] = [
     recurring: true,
   },
   {
-    pattern: plWordRegex(['play', 'orange', 'plus', 'icloud']),
+    pattern: plWordRegex(['icloud']),
     category: 'Subscriptions & Digital',
     recurring: true,
   },
@@ -251,11 +258,7 @@ const POLISH_EXPENSE_KEYWORDS: KeywordRule[] = [
         'orlen',
         'circle\\s*k',
         'statoil',
-        'shell',
-        'moya',
-        'amic',
         'lotos',
-        'avia',
         'jakdojade',
         'city-nav',
         'koleo',
@@ -294,6 +297,10 @@ const POLISH_EXPENSE_KEYWORDS: KeywordRule[] = [
     pattern: plWordRegex([
       'bp',
       'mol',
+      'shell',
+      'moya',
+      'amic',
+      'avia',
       'uber',
       'bolt',
       'taxi',
@@ -555,6 +562,13 @@ const POLISH_EXPENSE_KEYWORDS: KeywordRule[] = [
   {
     pattern: plWordRegex(['kino', 'teatr', 'opera', 'muzeum', 'zoo', 'hotel', 'hostel', 'tui']),
     category: 'Entertainment & Travel',
+  },
+
+  // Generic single-word Polish telecom brands placed last so "Apteka Plus", "Hotel Plus", or "Orange Cafe" match specific domain nouns first
+  {
+    pattern: plWordRegex(['play', 'orange', 'plus']),
+    category: 'Subscriptions & Digital',
+    recurring: true,
   },
 ];
 

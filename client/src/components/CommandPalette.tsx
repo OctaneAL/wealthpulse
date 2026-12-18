@@ -64,6 +64,8 @@ export function CommandPalette() {
   const [activeIndex, setActiveIndex] = useState(0);
   const inputRef = useRef<HTMLInputElement | null>(null);
 
+  const itemRefs = useRef<Record<number, HTMLButtonElement | null>>({});
+
   const close = () => {
     setCommandPaletteOpen(false);
     setQuery('');
@@ -164,6 +166,15 @@ export function CommandPalette() {
         },
       },
       {
+        id: 'act-export-expenses-csv',
+        group: 'Quick Actions',
+        label: 'Download Expenses CSV Export',
+        icon: Receipt,
+        run: () => {
+          window.location.href = '/api/export/expenses-csv';
+        },
+      },
+      {
         id: 'act-logout',
         group: 'Quick Actions',
         label: 'Lock Vault (Sign Out)',
@@ -183,29 +194,40 @@ export function CommandPalette() {
     ]
   );
 
-  // Pre-aggregate unique PKO merchants for instant search
+  // Pre-aggregate unique PKO spending merchants (net of refunds/offsets, excluding transfers & income)
   const aggregatedMerchants = useMemo<AggregatedPaletteMerchant[]>(() => {
     const map = new Map<string, AggregatedPaletteMerchant>();
     for (const tx of pkoTransactions) {
+      if (tx.isExcluded || tx.direction === 'transfer' || tx.direction === 'income') {
+        continue;
+      }
       const clean = tx.merchantName.trim();
       if (!clean) continue;
       const key = clean.toLowerCase();
+      const signedSpend = tx.direction === 'offset' ? -tx.amount : tx.amount;
       const existing = map.get(key);
       if (!existing) {
         map.set(key, {
           merchantName: clean,
           category: tx.category,
-          txCount: 1,
-          totalAmountPln: tx.amount,
+          txCount: tx.direction === 'expense' ? 1 : 0,
+          totalAmountPln: signedSpend,
         });
       } else {
-        existing.txCount += 1;
-        existing.totalAmountPln += tx.amount;
+        if (tx.direction === 'expense') {
+          existing.txCount += 1;
+          existing.category = tx.category;
+        }
+        existing.totalAmountPln += signedSpend;
       }
     }
-    return [...map.values()].sort(
-      (a, b) => b.txCount - a.txCount || b.totalAmountPln - a.totalAmountPln
-    );
+    return [...map.values()]
+      .map((m) => ({
+        ...m,
+        txCount: Math.max(1, m.txCount),
+        totalAmountPln: Math.max(0, m.totalAmountPln),
+      }))
+      .sort((a, b) => b.txCount - a.txCount || b.totalAmountPln - a.totalAmountPln);
   }, [pkoTransactions]);
 
   const sortedSnapshotsDesc = useMemo(
@@ -305,6 +327,12 @@ export function CommandPalette() {
 
   useEffect(() => {
     if (commandPaletteOpen) {
+      itemRefs.current[activeIndex]?.scrollIntoView({ block: 'nearest' });
+    }
+  }, [activeIndex, commandPaletteOpen]);
+
+  useEffect(() => {
+    if (commandPaletteOpen) {
       setTimeout(() => inputRef.current?.focus(), 10);
     }
   }, [commandPaletteOpen]);
@@ -381,6 +409,9 @@ export function CommandPalette() {
                     </div>
                   )}
                   <button
+                    ref={(el) => {
+                      itemRefs.current[idx] = el;
+                    }}
                     type="button"
                     onMouseEnter={() => setActiveIndex(idx)}
                     onClick={() => {

@@ -31,6 +31,19 @@ import {
 import { useWealth } from '../context/WealthContext';
 import { cn } from '../lib/utils';
 
+function formatRelativeAge(isoStr: string | null | undefined): string | null {
+  if (!isoStr) return null;
+  const parsedMs = new Date(isoStr).getTime();
+  if (Number.isNaN(parsedMs)) return null;
+  const diffMin = Math.max(0, Math.floor((Date.now() - parsedMs) / 60_000));
+  if (diffMin < 1) return 'just now';
+  if (diffMin < 60) return `${diffMin}m ago`;
+  const diffHours = Math.floor(diffMin / 60);
+  if (diffHours < 24) return `${diffHours}h ago`;
+  const diffDays = Math.floor(diffHours / 24);
+  return `${diffDays}d ago`;
+}
+
 export function UpdateSnapshotPage() {
   const { accounts, snapshots, baseCurrency, fx, pkoStatus, privacyBlur, saveSnapshot } =
     useWealth();
@@ -49,9 +62,18 @@ export function UpdateSnapshotPage() {
   const [prefilledValues, setPrefilledValues] = useState<Record<string, number>>({});
   const [modifiedIds, setModifiedIds] = useState<Set<string>>(new Set());
   const [fieldErrors, setFieldErrors] = useState<Record<string, string>>({});
+  const [focusedId, setFocusedId] = useState<string | null>(null);
   const [note, setNote] = useState('');
   const [saving, setSaving] = useState(false);
-  const [typoGuardState, setTypoGuardState] = useState<TypoGuardResult | null>(null);
+  const [typoGuardState, setTypoGuardState] = useState<{
+    guard: TypoGuardResult;
+    balancesToSave: Record<string, number>;
+  } | null>(null);
+
+  const pkoBalanceAge = useMemo(
+    () => formatRelativeAge(pkoStatus?.latestBalanceAt),
+    [pkoStatus?.latestBalanceAt]
+  );
 
   const inputRefs = useRef<Record<string, HTMLInputElement | null>>({});
 
@@ -157,7 +179,8 @@ export function UpdateSnapshotPage() {
     });
   };
 
-  // Live preview balances (evaluate in-flight valid input or fall back to committed value)
+  // Live preview balances (evaluate in-flight valid input or fall back to committed value,
+  // preserving archived accounts' balances when editing an existing snapshot)
   const liveBalances = useMemo(() => {
     const out: Record<string, number> = {};
     for (const acc of activeAccounts) {
@@ -166,18 +189,25 @@ export function UpdateSnapshotPage() {
       const parsed = evaluateInlineMath(raw, base);
       out[acc.id] = parsed.ok ? parsed.value : committedValues[acc.id] ?? 0;
     }
+    if (existingForDate) {
+      for (const [accId, bal] of Object.entries(existingForDate.balances)) {
+        if (!(accId in out)) {
+          out[accId] = bal;
+        }
+      }
+    }
     return out;
-  }, [activeAccounts, committedValues, prefilledValues, rawInputs]);
+  }, [activeAccounts, committedValues, existingForDate, prefilledValues, rawInputs]);
 
   const liveValuation = useMemo(
     () =>
       computeSnapshotValuation(
-        { balances: liveBalances, fxRates: fx.rates },
-        activeAccounts,
+        { balances: liveBalances, fxRates: existingForDate?.fxRates ?? fx.rates },
+        accounts,
         baseCurrency,
         fx.rates
       ),
-    [activeAccounts, baseCurrency, fx.rates, liveBalances]
+    [accounts, baseCurrency, existingForDate?.fxRates, fx.rates, liveBalances]
   );
 
   const priorValuation = useMemo(
@@ -249,7 +279,7 @@ export function UpdateSnapshotPage() {
     );
 
     if (guard.triggered) {
-      setTypoGuardState(guard);
+      setTypoGuardState({ guard, balancesToSave: finalBalances });
       return;
     }
 
@@ -476,10 +506,13 @@ export function UpdateSnapshotPage() {
 
                       <div className="text-[11px] text-[var(--text-muted)] pl-4.5 flex items-center gap-3">
                         <span>
-                          Prior: {formatMoney(priorBal, acc.currency)}
+                          Prior:{' '}
+                          <span className={cn(privacyBlur && 'privacy-blur')}>
+                            {formatMoney(priorBal, acc.currency)}
+                          </span>
                         </span>
                         {acc.currency !== baseCurrency && (
-                          <span>
+                          <span className={cn(privacyBlur && 'privacy-blur')}>
                             ≈{' '}
                             {formatMoney(
                               convertCurrency(currentNum, acc.currency, baseCurrency, fx.rates),
@@ -493,9 +526,19 @@ export function UpdateSnapshotPage() {
                     {/* Right: Opt-In PKO Hint + Live Delta + Math Input + Reset */}
                     <div className="flex flex-wrap items-center gap-2.5 sm:justify-end">
                       {acc.isPkoLinked && pkoStatus?.latestBalance != null && (
-                        <div className="inline-flex items-center gap-1.5 px-2.5 py-1 rounded-lg bg-sky-500/12 border border-sky-500/25 text-xs text-sky-400 tabular-nums shrink-0">
+                        <div
+                          title={
+                            pkoStatus.latestBalanceAt
+                              ? `PKO balance synced at ${pkoStatus.latestBalanceAt}`
+                              : undefined
+                          }
+                          className="inline-flex items-center gap-1.5 px-2.5 py-1 rounded-lg bg-sky-500/12 border border-sky-500/25 text-xs text-sky-400 tabular-nums shrink-0"
+                        >
                           <Landmark className="w-3.5 h-3.5 shrink-0" />
-                          <span>PKO Live:</span>
+                          <span>
+                            PKO Live
+                            {pkoBalanceAge ? ` (${pkoBalanceAge})` : ''}:
+                          </span>
                           <span
                             className={cn(
                               'font-mono-num font-semibold',
@@ -528,7 +571,8 @@ export function UpdateSnapshotPage() {
                             'px-2 py-1 rounded-md text-xs font-mono-num font-semibold shrink-0',
                             nativeDelta > 0
                               ? 'bg-[var(--positive-soft)] text-[var(--positive)]'
-                              : 'bg-[var(--negative-soft)] text-[var(--negative)]'
+                              : 'bg-[var(--negative-soft)] text-[var(--negative)]',
+                            privacyBlur && 'privacy-blur'
                           )}
                         >
                           {formatMoney(nativeDelta, acc.currency, { signed: true })}
@@ -555,8 +599,12 @@ export function UpdateSnapshotPage() {
                               });
                             }
                           }}
-                          onFocus={(e) => e.currentTarget.select()}
+                          onFocus={(e) => {
+                            setFocusedId(acc.id);
+                            e.currentTarget.select();
+                          }}
                           onBlur={() => {
+                            setFocusedId((prev) => (prev === acc.id ? null : prev));
                             commitField(acc.id);
                           }}
                           onKeyDown={(e) => {
@@ -574,7 +622,8 @@ export function UpdateSnapshotPage() {
                           className={cn(
                             'wp-input w-full h-9 pl-3 pr-11 text-right font-mono-num text-sm',
                             isModified && 'border-[var(--accent-primary)] font-semibold',
-                            err && 'border-[var(--negative)]'
+                            err && 'border-[var(--negative)]',
+                            privacyBlur && focusedId !== acc.id && 'privacy-blur'
                           )}
                         />
                         <span className="absolute right-3 top-1/2 -translate-y-1/2 text-[11px] font-mono-num text-[var(--text-muted)] pointer-events-none">
@@ -584,7 +633,9 @@ export function UpdateSnapshotPage() {
                         {liveEval.ok && liveEval.isExpression && (
                           <div className="text-[11px] text-[var(--accent-primary)] font-mono-num text-right mt-1 flex items-center justify-end gap-1">
                             <Calculator className="w-3 h-3" />
-                            <span>= {formatMoney(liveEval.value, acc.currency)}</span>
+                            <span className={cn(privacyBlur && 'privacy-blur')}>
+                              = {formatMoney(liveEval.value, acc.currency)}
+                            </span>
                           </div>
                         )}
                         {err && (
@@ -664,14 +715,21 @@ export function UpdateSnapshotPage() {
                 <div className="font-semibold text-[var(--text-primary)]">
                   Net Worth changed by{' '}
                   <span className="tabular-nums">
-                    {typoGuardState.deltaPct >= 0 ? '+' : ''}
-                    {typoGuardState.deltaPct.toFixed(1)}%
+                    {typoGuardState.guard.deltaPct >= 0 ? '+' : ''}
+                    {typoGuardState.guard.deltaPct.toFixed(1)}%
                   </span>{' '}
-                  ({formatMoney(typoGuardState.deltaBase, baseCurrency, { signed: true })})
+                  <span className={cn(privacyBlur && 'privacy-blur')}>
+                    ({formatMoney(typoGuardState.guard.deltaBase, baseCurrency, { signed: true })})
+                  </span>
                 </div>
-                <div className="text-[var(--text-secondary)] tabular-nums">
-                  Prior: {formatMoney(typoGuardState.prevNetWorth, baseCurrency)} → New:{' '}
-                  {formatMoney(typoGuardState.newNetWorth, baseCurrency)}
+                <div
+                  className={cn(
+                    'text-[var(--text-secondary)] tabular-nums',
+                    privacyBlur && 'privacy-blur'
+                  )}
+                >
+                  Prior: {formatMoney(typoGuardState.guard.prevNetWorth, baseCurrency)} → New:{' '}
+                  {formatMoney(typoGuardState.guard.newNetWorth, baseCurrency)}
                 </div>
               </div>
             </div>
@@ -681,14 +739,19 @@ export function UpdateSnapshotPage() {
                 Top Accounts Driving This Change:
               </div>
               <div className="divide-y divide-[var(--border-subtle)] border border-[var(--border-subtle)] rounded-xl overflow-hidden max-h-56 overflow-y-auto">
-                {typoGuardState.culprits.slice(0, 5).map((c) => (
+                {typoGuardState.guard.culprits.slice(0, 5).map((c) => (
                   <div
                     key={c.accountId}
                     className="px-3.5 py-2.5 flex items-center justify-between text-xs bg-[var(--bg-surface)]"
                   >
                     <div>
                       <div className="font-semibold">{c.accountName}</div>
-                      <div className="text-[11px] text-[var(--text-muted)] font-mono-num">
+                      <div
+                        className={cn(
+                          'text-[11px] text-[var(--text-muted)] font-mono-num',
+                          privacyBlur && 'privacy-blur'
+                        )}
+                      >
                         {formatMoney(c.prevBalance, c.currency)} →{' '}
                         {formatMoney(c.newBalance, c.currency)}
                       </div>
@@ -696,7 +759,8 @@ export function UpdateSnapshotPage() {
                     <div
                       className={cn(
                         'font-mono-num font-semibold text-right',
-                        c.deltaBase >= 0 ? 'text-[var(--positive)]' : 'text-[var(--negative)]'
+                        c.deltaBase >= 0 ? 'text-[var(--positive)]' : 'text-[var(--negative)]',
+                        privacyBlur && 'privacy-blur'
                       )}
                     >
                       <div>{formatMoney(c.deltaNative, c.currency, { signed: true })}</div>
@@ -719,7 +783,7 @@ export function UpdateSnapshotPage() {
                 id="confirm-typo-guard-save-btn"
                 variant="primary"
                 disabled={saving}
-                onClick={() => void executeSave(committedValues)}
+                onClick={() => void executeSave(typoGuardState.balancesToSave)}
               >
                 {saving ? 'Saving...' : 'Confirm & Save Snapshot'}
               </Button>

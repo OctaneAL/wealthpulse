@@ -38,6 +38,11 @@ function normalizeNumberToken(raw: string): number | null {
     }
     cleaned = cleaned.replace(/,/g, '');
   } else if (commaCount === 1 && dotCount === 0) {
+    // Guard against ambiguous single-comma 3-digit numbers like "12,400" (English thousands)
+    // being silently divided by 1,000 into 12.4.
+    if (/^[1-9]\d{0,2},\d{3}$/.test(cleaned)) {
+      return null;
+    }
     cleaned = cleaned.replace(',', '.');
   } else if (commaCount > 1 && dotCount === 0) {
     // Check strict 3-digit thousand separator pattern e.g. 1,250,000
@@ -66,7 +71,7 @@ function tokenize(expr: string): { ok: true; tokens: Token[] } | { ok: false; er
   while (i < expr.length) {
     const ch = expr[i];
 
-    if (ch === ' ' || ch === '\t' || ch === '\u00A0') {
+    if (ch === ' ' || ch === '\t' || ch === '\u00A0' || ch === '\u202F') {
       i++;
       continue;
     }
@@ -100,6 +105,12 @@ function tokenize(expr: string): { ok: true; tokens: Token[] } | { ok: false; er
       const rawNum = expr.slice(start, i);
       const num = normalizeNumberToken(rawNum);
       if (num === null) {
+        if (/^[1-9]\d{0,2},\d{3}$/.test(rawNum)) {
+          return {
+            ok: false,
+            error: `Ambiguous comma in "${rawNum}" — use "${rawNum.replace(',', '')}" or "."`,
+          };
+        }
         return { ok: false, error: `Invalid number "${rawNum}"` };
       }
       tokens.push({ type: 'number', value: num });
@@ -244,6 +255,12 @@ export function evaluateInlineMath(
     }
   } else if (expr.startsWith('+')) {
     isRelative = true;
+  }
+
+  // Collapse Unicode non-breaking spaces (\u00A0 / \u202F) used as Polish thousand separators
+  // in pasted bank strings (e.g. "12\u00A0400,50" -> "12400,50") while keeping plain ASCII "100 200" invalid.
+  while (/(\d)[\u00A0\u202F](\d{3}(?:[^\d]|$))/.test(expr)) {
+    expr = expr.replace(/(\d)[\u00A0\u202F](\d{3}(?:[^\d]|$))/g, '$1$2');
   }
 
   const tokenized = tokenize(expr);

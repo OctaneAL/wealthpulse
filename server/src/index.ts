@@ -8,6 +8,16 @@ async function bootstrap() {
   const port = Number(process.env.PORT) || 8080;
   const host = '0.0.0.0';
 
+  if (
+    process.env.NODE_ENV === 'production' &&
+    !process.env.ADMIN_PASSWORD_HASH &&
+    (!process.env.ADMIN_PASSWORD || process.env.ADMIN_PASSWORD === 'change-me-immediately')
+  ) {
+    console.warn(
+      '[wealthpulse] SECURITY WARNING: Production server is running with default or unset ADMIN_PASSWORD. Configure ADMIN_PASSWORD_HASH or a strong ADMIN_PASSWORD.'
+    );
+  }
+
   console.log('[wealthpulse] Connecting to PostgreSQL and running Drizzle migrations...');
   const db = getDb();
   await runMigrations(db);

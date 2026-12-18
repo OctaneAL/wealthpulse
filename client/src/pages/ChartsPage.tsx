@@ -74,6 +74,7 @@ export function ChartsPage() {
     netWorth: true,
     liquid: true,
     investment: true,
+    blocked: false,
   });
   const [highlightedEventDate, setHighlightedEventDate] = useState<string | null>(null);
 
@@ -154,9 +155,16 @@ export function ChartsPage() {
       if (visibleSeries.investment && typeof pt.investment === 'number') {
         values.push(pt.investment);
       }
+      if (visibleSeries.blocked && typeof pt.blocked === 'number') {
+        values.push(pt.blocked);
+      }
       if (showForecast && typeof pt.forecastNetWorth === 'number') {
         values.push(pt.forecastNetWorth);
       }
+    }
+
+    if (values.length > 0 && showMilestoneLine && nextMilestoneTargetBase) {
+      values.push(nextMilestoneTargetBase.value);
     }
 
     if (values.length === 0) return [0, 1000];
@@ -176,7 +184,14 @@ export function ChartsPage() {
     const low = minVal >= 0 ? Math.floor(minVal * 0.97) : Math.floor(minVal * 1.03);
     const high = maxVal >= 0 ? Math.ceil(maxVal * 1.03) : Math.ceil(maxVal * 0.97);
     return [low, high];
-  }, [showForecast, timelineData, visibleSeries, zeroBaseline]);
+  }, [
+    nextMilestoneTargetBase,
+    showForecast,
+    showMilestoneLine,
+    timelineData,
+    visibleSeries,
+    zeroBaseline,
+  ]);
 
   const monthlyVelocity = useMemo(
     () => buildMonthlyVelocitySeries(sortedSnapshots, accounts, baseCurrency, fx.rates),
@@ -247,7 +262,7 @@ export function ChartsPage() {
   const toggleSeries = (key: keyof typeof visibleSeries) => {
     setVisibleSeries((prev) => {
       const next = { ...prev, [key]: !prev[key] };
-      if (!next.netWorth && !next.liquid && !next.investment) {
+      if (!next.netWorth && !next.liquid && !next.investment && !next.blocked) {
         return prev;
       }
       return next;
@@ -385,6 +400,7 @@ export function ChartsPage() {
               { key: 'netWorth' as const, label: 'Net Worth', color: '#10b981' },
               { key: 'liquid' as const, label: 'Liquid', color: '#38bdf8' },
               { key: 'investment' as const, label: 'Investments', color: '#fbbf24' },
+              { key: 'blocked' as const, label: 'Blocked', color: '#94a3b8' },
             ].map((s) => (
               <button
                 key={s.key}
@@ -445,6 +461,10 @@ export function ChartsPage() {
                 <linearGradient id="invGrad" x1="0" y1="0" x2="0" y2="1">
                   <stop offset="5%" stopColor="#fbbf24" stopOpacity={0.16} />
                   <stop offset="95%" stopColor="#fbbf24" stopOpacity={0} />
+                </linearGradient>
+                <linearGradient id="blkGrad" x1="0" y1="0" x2="0" y2="1">
+                  <stop offset="5%" stopColor="#94a3b8" stopOpacity={0.16} />
+                  <stop offset="95%" stopColor="#94a3b8" stopOpacity={0} />
                 </linearGradient>
               </defs>
 
@@ -511,6 +531,16 @@ export function ChartsPage() {
                             </span>
                           </div>
                         )}
+                      {!pt.isForecast &&
+                        visibleSeries.blocked &&
+                        pt.blocked !== undefined && (
+                          <div className="flex items-center justify-between gap-4">
+                            <span className="text-[var(--text-secondary)]">Blocked</span>
+                            <span className="font-mono-num text-[#94a3b8]">
+                              <MoneyValue amount={pt.blocked} currency={baseCurrency} />
+                            </span>
+                          </div>
+                        )}
                       {showForecast && pt.forecastNetWorth !== undefined && pt.isForecast && (
                         <div className="flex items-center justify-between gap-4">
                           <span className="text-[var(--text-secondary)]">Projected NW</span>
@@ -541,6 +571,19 @@ export function ChartsPage() {
                     fill: 'var(--text-secondary)',
                     fontSize: 11,
                   }}
+                />
+              )}
+
+              {visibleSeries.blocked && (
+                <Area
+                  type="monotone"
+                  dataKey="blocked"
+                  stroke="#94a3b8"
+                  strokeWidth={1.75}
+                  fill="url(#blkGrad)"
+                  dot={false}
+                  connectNulls={false}
+                  isAnimationActive={false}
                 />
               )}
 
@@ -841,9 +884,28 @@ export function ChartsPage() {
                   ))}
                 </Pie>
                 <Tooltip
-                  formatter={(value: number) =>
-                    privacyBlur ? '•••' : formatMoney(value, baseCurrency)
-                  }
+                  content={({ active, payload }) => {
+                    if (!active || !payload || payload.length === 0) return null;
+                    const item = payload[0].payload as {
+                      name: string;
+                      value: number;
+                      color: string;
+                    };
+                    return (
+                      <div className="wp-card px-3 py-2 text-xs shadow-xl space-y-0.5">
+                        <div className="flex items-center gap-2 font-semibold text-[var(--text-primary)]">
+                          <span
+                            className="w-2 h-2 rounded-full shrink-0"
+                            style={{ backgroundColor: item.color }}
+                          />
+                          <span>{item.name}</span>
+                        </div>
+                        <div className="font-mono-num text-[var(--text-secondary)]">
+                          <MoneyValue amount={item.value} currency={baseCurrency} />
+                        </div>
+                      </div>
+                    );
+                  }}
                 />
               </PieChart>
             </ResponsiveContainer>
@@ -972,9 +1034,33 @@ export function ChartsPage() {
                     axisLine={false}
                   />
                   <Tooltip
-                    formatter={(val: number) =>
-                      privacyBlur ? '•••' : formatMoney(val, baseCurrency)
-                    }
+                    cursor={{ fill: 'var(--bg-elevated)', opacity: 0.45 }}
+                    content={({ active, payload }) => {
+                      if (!active || !payload || payload.length === 0) return null;
+                      const acc = payload[0].payload as {
+                        name: string;
+                        currency: string;
+                        color: string;
+                        baseBalance: number;
+                      };
+                      return (
+                        <div className="wp-card px-3 py-2 text-xs shadow-xl space-y-0.5">
+                          <div className="flex items-center gap-2 font-semibold text-[var(--text-primary)]">
+                            <span
+                              className="w-2 h-2 rounded-full shrink-0"
+                              style={{ backgroundColor: acc.color }}
+                            />
+                            <span>{acc.name}</span>
+                            <span className="text-[10px] font-mono-num text-[var(--text-muted)]">
+                              ({acc.currency})
+                            </span>
+                          </div>
+                          <div className="font-mono-num text-[var(--text-secondary)]">
+                            <MoneyValue amount={acc.baseBalance} currency={baseCurrency} />
+                          </div>
+                        </div>
+                      );
+                    }}
                   />
                   <Bar dataKey="baseBalance" radius={[0, 4, 4, 0]} maxBarSize={22} isAnimationActive={false}>
                     {rankedAccounts.slice(0, 8).map((entry) => (

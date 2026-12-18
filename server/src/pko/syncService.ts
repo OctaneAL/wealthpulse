@@ -10,6 +10,7 @@ import {
   cleanPkoRemittanceAndMerchant,
   isPaymentGatewayName,
   matchUserCategoryRule,
+  resolveRuleApplicationForIndicator,
 } from '../../../shared/pko';
 import type {
   BulkUpdatePkoTransactionsInput,
@@ -47,6 +48,7 @@ import {
 
 export interface NormalizedPkoTransaction {
   id: string;
+  nullBalanceFallbackId?: string;
   bookingDate: string;
   valueDate: string | null;
   amount: number;
@@ -93,6 +95,7 @@ export function normalizeEnableBankingTransactions(
 ): NormalizedPkoTransaction[] {
   const normalized: NormalizedPkoTransaction[] = [];
   const signatureCounts = new Map<string, number>();
+  const nullBalanceSignatureCounts = new Map<string, number>();
   const usedIds = new Set<string>();
 
   for (const raw of rawList) {
@@ -189,6 +192,7 @@ export function normalizeEnableBankingTransactions(
         : '';
 
     let id: string;
+    let nullBalanceFallbackId: string | undefined;
     if (sanitizedRef.length >= 3) {
       const baseRefId = `pko_${sanitizedRef}`;
       if (!usedIds.has(baseRefId)) {
@@ -213,12 +217,27 @@ export function normalizeEnableBankingTransactions(
         balanceAfter,
         sameDayIndex,
       });
+
+      if (balanceAfter !== null) {
+        const nullBalTuple = `${bookingDate}|${positiveAmount.toFixed(2)}|${indicator}|${rawRemittance}|`;
+        const nullBalIndex = nullBalanceSignatureCounts.get(nullBalTuple) ?? 0;
+        nullBalanceSignatureCounts.set(nullBalTuple, nullBalIndex + 1);
+        nullBalanceFallbackId = buildFallbackTransactionHashId({
+          bookingDate,
+          amount: positiveAmount,
+          indicator,
+          rawRemittance,
+          balanceAfter: null,
+          sameDayIndex: nullBalIndex,
+        });
+      }
     }
 
     usedIds.add(id);
 
     normalized.push({
       id,
+      ...(nullBalanceFallbackId ? { nullBalanceFallbackId } : {}),
       bookingDate,
       valueDate,
       amount: positiveAmount,
@@ -279,13 +298,19 @@ export async function planPkoTransactionSync(params: {
     { id: string; isManualOverride: boolean; balanceAfter: string | null }
   >;
   rules: readonly PkoCategoryRule[];
-  categorizer?: (items: readonly CategorizerInputItem[]) => Promise<CategorizerOutputItem[]>;
+  userExamples?: readonly UserCategorizationExample[];
+  categorizer?: (
+    items: readonly CategorizerInputItem[],
+    userExamples?: readonly UserCategorizationExample[]
+  ) => Promise<CategorizerOutputItem[]>;
 }): Promise<PlannedSyncDiff> {
   const {
     normalizedTxs,
     existingById,
     rules,
-    categorizer = categorizeNewTransactionsWithGemini,
+    userExamples = [],
+    categorizer = (items, examples) =>
+      categorizeNewTransactionsWithGemini(items, process.env.GEMINI_API_KEY, examples),
   } = params;
 
   const toInsert: PlannedNewTransactionRow[] = [];
@@ -298,13 +323,15 @@ export async function planPkoTransactionSync(params: {
   let rulesMatchedCount = 0;
 
   for (const tx of normalizedTxs) {
-    const existing = existingById.get(tx.id);
+    const existing =
+      existingById.get(tx.id) ??
+      (tx.nullBalanceFallbackId ? existingById.get(tx.nullBalanceFallbackId) : undefined);
     if (existing) {
       existingSkippedCount++;
       // Only fill missing balanceAfter metadata if bank newly supplied it; never touch user/override fields
       if (existing.balanceAfter === null && tx.balanceAfter !== null && !existing.isManualOverride) {
         balanceAfterUpdates.push({
-          id: tx.id,
+          id: existing.id,
           balanceAfter: tx.balanceAfter.toFixed(2),
         });
       }
@@ -322,14 +349,10 @@ export async function planPkoTransactionSync(params: {
 
     if (matchedRule) {
       rulesMatchedCount++;
-      const defaultDir = tx.creditDebitIndicator === 'CRDT' ? 'income' : 'expense';
-      const direction =
-        matchedRule.direction ??
-        (matchedRule.category === 'Internal / Transfer' ? 'transfer' : defaultDir);
-      const isExcluded =
-        matchedRule.isExcluded !== null
-          ? matchedRule.isExcluded
-          : direction === 'transfer';
+      const resolved = resolveRuleApplicationForIndicator(
+        matchedRule,
+        tx.creditDebitIndicator
+      );
 
       toInsert.push({
         id: tx.id,
@@ -339,14 +362,14 @@ export async function planPkoTransactionSync(params: {
         signedAmount: tx.signedAmount.toFixed(2),
         currency: 'PLN',
         creditDebitIndicator: tx.creditDebitIndicator,
-        direction,
-        category: matchedRule.category,
+        direction: resolved.direction,
+        category: resolved.category,
         merchantName: matchedRule.cleanMerchantName?.trim() || tx.fallbackMerchantName,
         rawCounterparty: tx.rawCounterparty,
         rawRemittance: tx.rawRemittance,
         counterpartyAccount: tx.counterpartyAccount,
         balanceAfter: tx.balanceAfter !== null ? tx.balanceAfter.toFixed(2) : null,
-        isExcluded,
+        isExcluded: resolved.isExcluded,
         isManualOverride: false,
         isRecurring: false,
         aiConfidence: 1.0,
@@ -372,7 +395,7 @@ export async function planPkoTransactionSync(params: {
       counterpartyAccount: tx.counterpartyAccount,
     }));
 
-    const categorized = await categorizer(aiInputs);
+    const categorized = await categorizer(aiInputs, userExamples);
     const catById = new Map(categorized.map((c) => [c.id, c]));
 
     for (const { tx } of needsAiCategorization) {
@@ -665,21 +688,31 @@ export async function createOrUpdatePkoRuleAndApply(
   }
 
   const rule = serializePkoCategoryRule(savedRow);
+  const allRules = await listPkoRules(db);
 
-  // Retroactively update ONLY non-overridden (`isManualOverride === false`) rows matching pattern
+  // Retroactively update ONLY non-overridden (`isManualOverride === false`) rows where THIS rule wins longest-pattern precedence
   const nonOverridden = await db
     .select()
     .from(pkoTransactions)
     .where(eq(pkoTransactions.isManualOverride, false));
 
-  const patternLower = cleanPattern.toLowerCase();
+  const nonOverriddenById = new Map(nonOverridden.map((r) => [r.id, r]));
   const matchingIds: string[] = [];
 
   for (const row of nonOverridden) {
-    const haystack = [row.merchantName, row.rawCounterparty ?? '', row.rawRemittance]
-      .join(' | ')
-      .toLowerCase();
-    if (haystack.includes(patternLower)) {
+    const { merchantName: cleanedMerchant } = cleanPkoRemittanceAndMerchant(
+      row.rawRemittance,
+      row.rawCounterparty
+    );
+    const winningRule = matchUserCategoryRule(
+      {
+        merchantName: `${row.merchantName} | ${cleanedMerchant}`,
+        rawCounterparty: row.rawCounterparty,
+        rawRemittance: row.rawRemittance,
+      },
+      allRules
+    );
+    if (winningRule && winningRule.id === rule.id) {
       matchingIds.push(row.id);
     }
   }
@@ -687,24 +720,19 @@ export async function createOrUpdatePkoRuleAndApply(
   if (matchingIds.length > 0) {
     await db.transaction(async (tx) => {
       for (const txId of matchingIds) {
-        const orig = nonOverridden.find((r) => r.id === txId)!;
-        const defaultDir = orig.creditDebitIndicator === 'CRDT' ? 'income' : 'expense';
-        const nextDirection =
-          rule.direction ??
-          (rule.category === 'Internal / Transfer' ? 'transfer' : orig.direction || defaultDir);
-        const nextExcluded =
-          rule.isExcluded !== null
-            ? rule.isExcluded
-            : nextDirection === 'transfer'
-              ? true
-              : orig.isExcluded;
+        const orig = nonOverriddenById.get(txId);
+        if (!orig) continue;
+        const resolved = resolveRuleApplicationForIndicator(
+          rule,
+          orig.creditDebitIndicator
+        );
 
         await tx
           .update(pkoTransactions)
           .set({
-            category: rule.category,
-            direction: nextDirection,
-            isExcluded: nextExcluded,
+            category: resolved.category,
+            direction: resolved.direction,
+            isExcluded: resolved.isExcluded,
             ...(rule.cleanMerchantName ? { merchantName: rule.cleanMerchantName } : {}),
           })
           .where(
@@ -762,11 +790,22 @@ export async function bulkUpdatePkoTransactions(
     const sampleRow = updatedRows[0];
     const effectiveCat = patch.category ?? sampleRow?.category;
     if (effectiveCat) {
+      const effectiveExcluded = patch.isExcluded ?? sampleRow?.isExcluded ?? null;
+      const rawDir = patch.direction ?? sampleRow?.direction ?? null;
+      // Leave direction null for normal spending-category rules so DBIT purchases resolve to 'expense'
+      // and CRDT store refunds resolve to 'offset' without cross-corrupting each other.
+      const ruleDirection =
+        effectiveCat === 'Internal / Transfer' || rawDir === 'transfer'
+          ? 'transfer'
+          : effectiveCat === 'Salary & Income' || rawDir === 'income'
+            ? 'income'
+            : null;
+
       const ruleRes = await createOrUpdatePkoRuleAndApply(db, {
         matchPattern: saveRule.matchPattern.trim(),
         category: effectiveCat,
-        direction: patch.direction ?? sampleRow?.direction ?? null,
-        isExcluded: patch.isExcluded ?? sampleRow?.isExcluded ?? null,
+        direction: ruleDirection,
+        isExcluded: effectiveExcluded,
         cleanMerchantName:
           saveRule.cleanMerchantName?.trim() ||
           patch.merchantName?.trim() ||
@@ -904,21 +943,17 @@ export async function reanalyzePkoTransactions(
 
     if (matchedRule) {
       rulesMatchedCount++;
-      const defaultDir = row.creditDebitIndicator === 'CRDT' ? 'income' : 'expense';
-      const direction =
-        matchedRule.direction ??
-        (matchedRule.category === 'Internal / Transfer' ? 'transfer' : defaultDir);
-      const isExcluded =
-        matchedRule.isExcluded !== null
-          ? matchedRule.isExcluded
-          : direction === 'transfer';
+      const resolved = resolveRuleApplicationForIndicator(
+        matchedRule,
+        row.creditDebitIndicator
+      );
 
       updates.push({
         id: row.id,
         merchantName: matchedRule.cleanMerchantName?.trim() || cleanedMerchant,
-        category: matchedRule.category,
-        direction,
-        isExcluded,
+        category: resolved.category,
+        direction: resolved.direction,
+        isExcluded: resolved.isExcluded,
         isRecurring: row.isRecurring,
         aiConfidence: 1.0,
       });
@@ -1027,6 +1062,18 @@ export class SyncAlreadyRunningError extends Error {
   }
 }
 
+export function computeAdaptiveSyncLookbackDays(
+  lastSyncAt: Date | null,
+  minDays = 14,
+  nowMs: number = Date.now()
+): number {
+  if (!lastSyncAt || Number.isNaN(lastSyncAt.getTime())) {
+    return 180;
+  }
+  const elapsedDays = Math.max(0, Math.ceil((nowMs - lastSyncAt.getTime()) / 86_400_000));
+  return Math.min(180, Math.max(minDays, elapsedDays + 5));
+}
+
 /**
  * Executes an idempotent PKO Bank Polski balance + transactions sync.
  * STRICT NON-INTERFERENCE: Never touches `snapshots` or `snapshot_balances`.
@@ -1061,11 +1108,18 @@ export async function syncPkoAccount(
       listPkoRules(db),
     ]);
 
+    const userExamples = await buildUserFewShotExamples(db, rules);
     const normalizedTxs = normalizeEnableBankingTransactions(rawTransactions);
-    const batchIds = normalizedTxs.map((t) => t.id);
+    const lookupIds = Array.from(
+      new Set(
+        normalizedTxs.flatMap((t) =>
+          t.nullBalanceFallbackId ? [t.id, t.nullBalanceFallbackId] : [t.id]
+        )
+      )
+    );
 
     const existingRows =
-      batchIds.length > 0
+      lookupIds.length > 0
         ? await db
             .select({
               id: pkoTransactions.id,
@@ -1073,7 +1127,7 @@ export async function syncPkoAccount(
               balanceAfter: pkoTransactions.balanceAfter,
             })
             .from(pkoTransactions)
-            .where(inArray(pkoTransactions.id, batchIds))
+            .where(inArray(pkoTransactions.id, lookupIds))
         : [];
 
     const existingById = new Map(existingRows.map((r) => [r.id, r]));
@@ -1082,6 +1136,7 @@ export async function syncPkoAccount(
       normalizedTxs,
       existingById,
       rules,
+      userExamples,
     });
 
     const now = new Date();
@@ -1181,7 +1236,7 @@ export function startPkoDailyCron(db: AppDb): ScheduledTask | null {
     return scheduledCronTask;
   }
 
-  // Daily at 05:30 UTC: 14-day rolling lookback + balance refresh
+  // Daily at 05:30 UTC: adaptive rolling lookback (minimum 14d, up to 180d if offline) + balance refresh
   scheduledCronTask = cron.schedule(
     '30 5 * * *',
     async () => {
@@ -1190,8 +1245,9 @@ export function startPkoDailyCron(db: AppDb): ScheduledTask | null {
         if (!status.accountUid || !status.sessionId || !isEnableBankingConfigured()) {
           return;
         }
-        console.log('[pko-cron] Starting scheduled daily 14-day PKO sync...');
-        const res = await syncPkoAccount(db, { days: 14 });
+        const lookbackDays = computeAdaptiveSyncLookbackDays(status.lastSyncAt, 14);
+        console.log(`[pko-cron] Starting scheduled daily ${lookbackDays}-day PKO sync...`);
+        const res = await syncPkoAccount(db, { days: lookbackDays });
         console.log(
           `[pko-cron] Completed: ${res.newCount} new tx, balance=${res.latestBalance ?? 'n/a'} PLN`
         );

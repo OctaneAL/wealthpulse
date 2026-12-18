@@ -281,7 +281,9 @@ export function analyzeRecurringAndMerchants(
     }
 
     const isSubCategory =
-      !isGateway && dominantCategory === 'Subscriptions & Digital';
+      !isGateway &&
+      dominantCategory === 'Subscriptions & Digital' &&
+      dailyEvents.length >= 2;
 
     if (!hasManualRecurringFlag && !isSubCategory && !matchesMonthlyCadence) {
       continue;

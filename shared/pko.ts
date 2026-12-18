@@ -236,8 +236,11 @@ export function cleanPkoRemittanceAndMerchant(
 
   chosen = stripGatewayPrefix(chosen)
     .replace(/\s+(?:NR|SKLEP|PUNKT|STACJA|TERMINAL|FILIA|ODDZIAL)\s*#?\d+[A-Z0-9-]*$/i, '')
-    .replace(/\s+(?:SP\.?\s*Z\s*O\.?\s*O\.?|S\.?\s*A\.?|SP\.?\s*K\.?)$/i, '')
-    .replace(/\s+[A-Z]?\d{4,}$/i, '')
+    .replace(
+      /\s+(?:(?:SPÓŁKA|SPOLKA)\s+Z\s+OGRANICZON[ĄA]\s+ODPOWIEDZIALNO[ŚS]CI[ĄA](?:\s+SP\.?\s*K\.?)?|(?:SPÓŁKA|SPOLKA)\s+(?:AKCYJNA|KOMANDYTOWA|KOMANDYTOWO-AKCYJNA|JAWNA)|SP\.?\s*Z\s*O\.?\s*O\.?(?:\s+SP\.?\s*K\.?)?|S\.?\s*A\.?|SP\.?\s*K\.?|SP\.?\s*J\.?)$/i,
+      ''
+    )
+    .replace(/\s+(?:[A-Z]\d{3,}|\d{4,})$/i, '')
     .trim();
 
   if (chosen.length > 64) {
@@ -281,6 +284,70 @@ export function matchUserCategoryRule(
   }
 
   return null;
+}
+
+/**
+ * Resolves a matched user rule safely against the transaction's bank indicator (`DBIT` vs `CRDT`)
+ * so an outgoing purchase (`DBIT`) can never be turned into `'offset'`/`'income'`, and an incoming
+ * store refund (`CRDT`) matching a spending-category rule nets cleanly as `'offset'` instead of `'expense'`.
+ */
+export function resolveRuleApplicationForIndicator(
+  rule: Pick<PkoCategoryRule, 'category' | 'direction' | 'isExcluded'>,
+  indicator: CreditDebitIndicator
+): {
+  category: ExpenseCategory;
+  direction: ExpenseDirection;
+  isExcluded: boolean;
+} {
+  if (
+    rule.category === 'Internal / Transfer' ||
+    rule.direction === 'transfer' ||
+    rule.isExcluded === true
+  ) {
+    return {
+      category: rule.category,
+      direction:
+        rule.direction === 'transfer' || rule.category === 'Internal / Transfer'
+          ? 'transfer'
+          : indicator === 'CRDT'
+            ? 'income'
+            : 'expense',
+      isExcluded: true,
+    };
+  }
+
+  if (indicator === 'DBIT') {
+    const safeCat: ExpenseCategory =
+      rule.category === 'Salary & Income' ? 'Other' : rule.category;
+    return {
+      category: safeCat,
+      direction: 'expense',
+      isExcluded: Boolean(rule.isExcluded ?? false),
+    };
+  }
+
+  // Incoming credit (CRDT)
+  if (rule.category === 'Salary & Income' || rule.direction === 'income') {
+    return {
+      category: rule.category,
+      direction: 'income',
+      isExcluded: Boolean(rule.isExcluded ?? false),
+    };
+  }
+
+  if (rule.direction === 'offset' || rule.category !== 'Other') {
+    return {
+      category: rule.category,
+      direction: 'offset',
+      isExcluded: Boolean(rule.isExcluded ?? false),
+    };
+  }
+
+  return {
+    category: 'Other',
+    direction: 'income',
+    isExcluded: Boolean(rule.isExcluded ?? false),
+  };
 }
 
 /**

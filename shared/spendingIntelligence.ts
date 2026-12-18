@@ -990,7 +990,9 @@ export function computeWealthSpendingBridge(params: {
   const snapsInMonth = sortedSnaps.filter(
     (s) => s.date >= monthStart && s.date <= monthEnd
   );
-  const snapsOnOrBeforeStart = sortedSnaps.filter((s) => s.date <= monthStart);
+  const snapsOnOrBeforeStart = sortedSnaps.filter(
+    (s) => s.date <= monthStart && diffCalendarDays(s.date, monthStart) <= 15
+  );
   const snapsSoonAfterEnd = sortedSnaps.filter(
     (s) => s.date > monthEnd && diffCalendarDays(monthEnd, s.date) <= 10
   );
@@ -1019,13 +1021,14 @@ export function computeWealthSpendingBridge(params: {
   const pkoNetSpendPln = pkoGrossExpensePln - pkoOffsetPln;
   const pkoNetCashflowPln = Number((pkoIncomePln - pkoNetSpendPln).toFixed(2));
 
-  // Use endSnap's FX rates (if stored) for historical currency consistency
+  // Match computeFxAttribution's ratePrev basis (startSnap.fxRates) so PLN cashflow and PLN balance realGrowth use identical FX
+  const cashflowFxBasis = startSnap.fxRates ?? endSnap.fxRates;
   const pkoRealIncomeBase = Number(
     convertCurrency(
       pkoIncomePln,
       'PLN',
       baseCurrency,
-      endSnap.fxRates,
+      cashflowFxBasis,
       latestRates
     ).toFixed(2)
   );
@@ -1034,7 +1037,7 @@ export function computeWealthSpendingBridge(params: {
       pkoNetSpendPln,
       'PLN',
       baseCurrency,
-      endSnap.fxRates,
+      cashflowFxBasis,
       latestRates
     ).toFixed(2)
   );

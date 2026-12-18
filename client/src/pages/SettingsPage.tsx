@@ -53,6 +53,7 @@ export function SettingsPage() {
     baseCurrency,
     setBaseCurrency,
     accounts,
+    snapshots,
     createAccount,
     updateAccount,
     reorderAccounts,
@@ -82,6 +83,14 @@ export function SettingsPage() {
   // Firestore import state
   const [importing, setImporting] = useState(false);
   const [importSummary, setImportSummary] = useState<FirestoreImportSummary | null>(null);
+
+  const editingAccountHasBalances = useMemo(
+    () =>
+      Boolean(
+        editingAccount && snapshots.some((s) => editingAccount.id in s.balances)
+      ),
+    [editingAccount, snapshots]
+  );
 
   const orderedAccounts = useMemo(
     () =>
@@ -115,7 +124,7 @@ export function SettingsPage() {
     setPillar(acc.pillar);
     setCurrency(acc.currency);
     setColor(acc.color);
-    setIsPkoLinked(acc.isPkoLinked);
+    setIsPkoLinked(acc.currency === 'PLN' && acc.isPkoLinked);
     setFormError(null);
     setModalOpen(true);
   };
@@ -135,6 +144,7 @@ export function SettingsPage() {
       return;
     }
 
+    const safePkoLinked = currency === 'PLN' ? isPkoLinked : false;
     setSubmitting(true);
     setFormError(null);
     try {
@@ -143,9 +153,9 @@ export function SettingsPage() {
           name: name.trim(),
           type,
           pillar,
-          currency,
+          ...(editingAccountHasBalances ? {} : { currency }),
           color,
-          isPkoLinked,
+          isPkoLinked: safePkoLinked,
         });
       } else {
         await createAccount({
@@ -154,7 +164,7 @@ export function SettingsPage() {
           pillar,
           currency,
           color,
-          isPkoLinked,
+          isPkoLinked: safePkoLinked,
           isArchived: false,
         });
       }
@@ -436,8 +446,8 @@ export function SettingsPage() {
 
             <p className="text-xs text-[var(--text-secondary)] leading-relaxed">
               Export a complete structured JSON backup of all settings, accounts, snapshots, stored
-              FX rates, debts, and milestones — or download a spreadsheet-ready CSV matrix of every
-              historical snapshot.
+              FX rates, debts, milestones, PKO transactions, and category rules — or download
+              spreadsheet-ready CSV exports of historical snapshots and PKO expenses.
             </p>
           </div>
 
@@ -458,6 +468,15 @@ export function SettingsPage() {
             >
               <FileSpreadsheet className="w-4 h-4" />
               <span>Export Snapshots CSV</span>
+            </a>
+
+            <a
+              id="export-expenses-csv-link"
+              href="/api/export/expenses-csv"
+              className="inline-flex items-center justify-center h-9 px-3.5 text-sm font-medium rounded-lg gap-2 bg-[var(--bg-elevated)] text-[var(--text-primary)] hover:bg-[var(--bg-hover)] border border-[var(--border-subtle)] transition-colors"
+            >
+              <FileSpreadsheet className="w-4 h-4" />
+              <span>Export Expenses CSV</span>
             </a>
           </div>
         </Card>
@@ -589,8 +608,23 @@ export function SettingsPage() {
               </label>
               <select
                 value={currency}
-                onChange={(e) => setCurrency(e.target.value as Currency)}
-                className="wp-input w-full h-9 px-2.5 text-sm"
+                disabled={editingAccountHasBalances}
+                title={
+                  editingAccountHasBalances
+                    ? 'Cannot change currency of an account with recorded snapshot balances'
+                    : undefined
+                }
+                onChange={(e) => {
+                  const nextCur = e.target.value as Currency;
+                  setCurrency(nextCur);
+                  if (nextCur !== 'PLN') {
+                    setIsPkoLinked(false);
+                  }
+                }}
+                className={cn(
+                  'wp-input w-full h-9 px-2.5 text-sm',
+                  editingAccountHasBalances && 'opacity-60 cursor-not-allowed'
+                )}
               >
                 {CURRENCIES.map((c) => (
                   <option key={c} value={c}>
@@ -598,6 +632,11 @@ export function SettingsPage() {
                   </option>
                 ))}
               </select>
+              {editingAccountHasBalances && (
+                <div className="text-[10px] text-[var(--text-muted)] mt-1">
+                  Locked (has snapshots)
+                </div>
+              )}
             </div>
           </div>
 
@@ -622,16 +661,30 @@ export function SettingsPage() {
             </div>
           </div>
 
-          <div className="wp-panel p-3 flex items-center justify-between gap-3">
+          <div
+            className={cn(
+              'wp-panel p-3 flex items-center justify-between gap-3',
+              currency !== 'PLN' && 'opacity-60'
+            )}
+          >
             <div>
               <div className="text-xs font-medium text-[var(--text-primary)]">
-                Link for PKO BP Balance Hint (Milestone 2)
+                Link for PKO BP Balance Hint
               </div>
               <div className="text-[11px] text-[var(--text-muted)]">
-                Marks this account for opt-in PKO statement balance reconciliation
+                {currency === 'PLN'
+                  ? 'Marks this PLN account for opt-in PKO statement balance reconciliation'
+                  : 'Requires PLN account currency'}
               </div>
             </div>
-            <Switch checked={isPkoLinked} onCheckedChange={setIsPkoLinked} />
+            <Switch
+              checked={currency === 'PLN' && isPkoLinked}
+              onCheckedChange={(checked) => {
+                if (currency === 'PLN') {
+                  setIsPkoLinked(checked);
+                }
+              }}
+            />
           </div>
 
           {formError && (

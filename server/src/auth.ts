@@ -177,6 +177,8 @@ export function parseCookies(cookieHeader: string | undefined): Record<string, s
   return out;
 }
 
+const MAX_TRACKED_IPS = 5000;
+
 export class LoginRateLimiter {
   private readonly records = new Map<string, { count: number; resetAt: number }>();
 
@@ -203,6 +205,15 @@ export class LoginRateLimiter {
   recordAttempt(ip: string, nowMs: number = Date.now()): void {
     const entry = this.records.get(ip);
     if (!entry || entry.resetAt <= nowMs) {
+      if (!entry && this.records.size >= MAX_TRACKED_IPS) {
+        this.pruneExpired(nowMs);
+        if (this.records.size >= MAX_TRACKED_IPS) {
+          const oldestKey = this.records.keys().next().value;
+          if (oldestKey !== undefined) {
+            this.records.delete(oldestKey);
+          }
+        }
+      }
       this.records.set(ip, { count: 1, resetAt: nowMs + this.windowMs });
     } else {
       entry.count += 1;
@@ -223,6 +234,11 @@ export class LoginRateLimiter {
       if (entry.resetAt <= nowMs) {
         this.records.delete(key);
       }
+    }
+    while (this.records.size > MAX_TRACKED_IPS) {
+      const oldestKey = this.records.keys().next().value;
+      if (oldestKey === undefined) break;
+      this.records.delete(oldestKey);
     }
   }
 }

@@ -334,9 +334,12 @@ export class EnableBankingClient {
       const url = `${this.baseUrl}${pathWithQuery}`;
       let res: Response;
 
+      const controller = new AbortController();
+      const timeout = setTimeout(() => controller.abort(), 20_000);
       try {
         res = await this.fetchImpl(url, {
           method,
+          signal: controller.signal,
           headers: {
             Authorization: `Bearer ${token}`,
             Accept: 'application/json',
@@ -351,6 +354,8 @@ export class EnableBankingClient {
           continue;
         }
         throw networkErr;
+      } finally {
+        clearTimeout(timeout);
       }
 
       if (res.status === 429 || res.status >= 500) {

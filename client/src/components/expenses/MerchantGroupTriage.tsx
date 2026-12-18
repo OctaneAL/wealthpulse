@@ -450,7 +450,15 @@ export function MerchantGroupTriage({
                       <div className="flex items-center gap-2">
                         <select
                           aria-label="Individual transaction category"
-                          value={txIsIgnored ? 'Internal / Transfer' : tx.category}
+                          value={
+                            txIsIgnored
+                              ? 'Internal / Transfer'
+                              : tx.creditDebitIndicator === 'CRDT' && tx.direction === 'income'
+                                ? 'Salary & Income'
+                                : SPENDING_CATEGORIES.includes(tx.category)
+                                  ? tx.category
+                                  : 'Other'
+                          }
                           onChange={(e) => {
                             const val = e.target.value as ExpenseCategory;
                             if (val === 'Internal / Transfer') {
@@ -459,15 +467,18 @@ export function MerchantGroupTriage({
                                 direction: 'transfer',
                                 isExcluded: true,
                               });
+                            } else if (val === 'Salary & Income') {
+                              void onUpdateSingleTx(tx, {
+                                category: 'Salary & Income',
+                                direction:
+                                  tx.creditDebitIndicator === 'CRDT' ? 'income' : 'expense',
+                                isExcluded: false,
+                              });
                             } else {
                               void onUpdateSingleTx(tx, {
                                 category: val,
                                 direction:
-                                  tx.creditDebitIndicator === 'CRDT'
-                                    ? tx.direction === 'offset'
-                                      ? 'offset'
-                                      : 'offset'
-                                    : 'expense',
+                                  tx.creditDebitIndicator === 'CRDT' ? 'offset' : 'expense',
                                 isExcluded: false,
                               });
                             }

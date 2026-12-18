@@ -68,6 +68,40 @@ export function tokenizeMerchantPhrase(raw: string): string[] {
   return lower.split(/\s+/).filter(Boolean);
 }
 
+const INVOICE_NETTO_CONTEXT_TOKENS = new Set([
+  'kwota',
+  'wartosc',
+  'cena',
+  'stawka',
+  'razem',
+  'suma',
+  'faktura',
+  'fv',
+  'vat',
+  'brutto',
+  'podatek',
+  'pln',
+]);
+
+function isAmbiguousSingleTokenOsmFalsePositive(
+  foldedToken: string,
+  tokens: readonly string[],
+  idx: number
+): boolean {
+  if (foldedToken === 'netto') {
+    const prev = idx > 0 ? foldPolishDiacritics(tokens[idx - 1]) : '';
+    const next = idx + 1 < tokens.length ? foldPolishDiacritics(tokens[idx + 1]) : '';
+    if (
+      INVOICE_NETTO_CONTEXT_TOKENS.has(prev) ||
+      INVOICE_NETTO_CONTEXT_TOKENS.has(next) ||
+      /^\d+(?:[.,]\d+)?$/.test(next)
+    ) {
+      return true;
+    }
+  }
+  return false;
+}
+
 function scanTokensAgainstOsmIndex(tokens: readonly string[]): OsmBrandMatch | null {
   if (tokens.length === 0) return null;
   const maxN = Math.min(5, tokens.length);
@@ -76,9 +110,11 @@ function scanTokensAgainstOsmIndex(tokens: readonly string[]): OsmBrandMatch | n
   for (let n = maxN; n >= 1; n--) {
     for (let i = 0; i <= tokens.length - n; i++) {
       const phrase = tokens.slice(i, i + n).join(' ');
-      const directHit =
-        OSM_POLAND_BRAND_INDEX[phrase] ??
-        OSM_POLAND_BRAND_INDEX[foldPolishDiacritics(phrase)];
+      const folded = foldPolishDiacritics(phrase);
+      if (n === 1 && isAmbiguousSingleTokenOsmFalsePositive(folded, tokens, i)) {
+        continue;
+      }
+      const directHit = OSM_POLAND_BRAND_INDEX[phrase] ?? OSM_POLAND_BRAND_INDEX[folded];
       if (directHit) {
         return {
           brandName: directHit[0],
@@ -629,9 +665,14 @@ export async function resolvePolishCompanyPkd(
     rawCompanyName
   );
 
+  const hasGenericFallback =
+    !tx.merchantName ||
+    tx.merchantName === 'PKO Transaction' ||
+    tx.merchantName === 'Unknown Merchant';
+
   const result: OpenDataEnrichmentMatch = {
     category: mapped.category,
-    merchantName: tx.merchantName || cleanedOfficial,
+    merchantName: hasGenericFallback ? cleanedOfficial || tx.merchantName : tx.merchantName,
     isRecurring: mapped.isRecurring,
     aiConfidence: 0.91,
     source: 'krs_pkd',
@@ -792,22 +833,30 @@ export async function enrichUnmatchedTransactionsWithOpenData(
     const rep = bucket[0];
 
     // 1. Try Polish KRS / MF VAT White List PKD resolution if company IBAN / NIP / KRS is present
+    const pkdSizeBefore = pkdByIdentifierCache.size;
     const pkdMatch = await resolvePolishCompanyPkd(rep, fetchFn);
-    if (pkdMatch) {
+    if (pkdByIdentifierCache.size > pkdSizeBefore) {
       networkLookupsUsed++;
+    }
+    if (pkdMatch) {
       for (const tx of bucket) {
         resultsByTxId.set(tx.id, pkdMatch);
       }
       continue;
     }
 
+    if (networkLookupsUsed >= maxLookups) break;
+
     // 2. Try OpenStreetMap Poland POI lookup (especially effective when POS card string has `Miasto:` or distinct shop name)
+    const osmSizeBefore = osmPoiCache.size;
     const osmMatch = await resolveOsmPolandPoi(
       rep,
       fetchFn,
       Boolean(options?.skipRateDelay)
     );
-    networkLookupsUsed++;
+    if (osmPoiCache.size > osmSizeBefore) {
+      networkLookupsUsed++;
+    }
     if (osmMatch) {
       for (const tx of bucket) {
         resultsByTxId.set(tx.id, osmMatch);

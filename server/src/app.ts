@@ -41,7 +41,11 @@ import { runFirestoreImport } from './importer';
 import { analyzeMilestonesWithAiFallback } from './milestones-ai';
 import { enableBankingClient, type EnableBankingClient } from './pko/enableBanking';
 import { createPkoApiRouter, createPkoCallbackHandler } from './pko/routes';
-import { getPkoStatusResponse } from './pko/syncService';
+import {
+  getPkoStatusResponse,
+  listPkoRules,
+  listPkoTransactions,
+} from './pko/syncService';
 import {
   ensureUserSettings,
   getSnapshotById,
@@ -105,6 +109,12 @@ export function createApp({
   const app = express();
 
   app.set('trust proxy', 1);
+  app.use((_req, res, next) => {
+    res.setHeader('X-Content-Type-Options', 'nosniff');
+    res.setHeader('X-Frame-Options', 'DENY');
+    res.setHeader('Referrer-Policy', 'strict-origin-when-cross-origin');
+    next();
+  });
   app.use(express.json({ limit: '2mb' }));
 
   // Public health check for Railway
@@ -197,6 +207,10 @@ export function createApp({
     '/api/accounts',
     asyncHandler(async (req, res) => {
       const input = CreateAccountInputSchema.parse(req.body);
+      if (input.isPkoLinked && input.currency !== 'PLN') {
+        res.status(400).json({ error: 'Only PLN accounts can be linked to PKO Bank Polski' });
+        return;
+      }
       const existing = await listAccounts(db);
       const nextSortOrder =
         input.sortOrder ??
@@ -250,6 +264,38 @@ export function createApp({
       const { id } = req.params;
       const patch = UpdateAccountInputSchema.parse(req.body);
 
+      const [existingAcc] = await db
+        .select()
+        .from(accounts)
+        .where(eq(accounts.id, id))
+        .limit(1);
+
+      if (!existingAcc) {
+        res.status(404).json({ error: 'Account not found' });
+        return;
+      }
+
+      const effectiveCurrency = patch.currency ?? existingAcc.currency;
+      const effectivePkoLinked = patch.isPkoLinked ?? existingAcc.isPkoLinked;
+      if (effectivePkoLinked && effectiveCurrency !== 'PLN') {
+        res.status(400).json({ error: 'Only PLN accounts can be linked to PKO Bank Polski' });
+        return;
+      }
+
+      if (patch.currency !== undefined && patch.currency !== existingAcc.currency) {
+        const existingBalances = await db
+          .select({ snapshotId: snapshotBalances.snapshotId })
+          .from(snapshotBalances)
+          .where(eq(snapshotBalances.accountId, id))
+          .limit(1);
+        if (existingBalances.length > 0) {
+          res.status(400).json({
+            error: 'Cannot change currency of an account with recorded snapshot balances',
+          });
+          return;
+        }
+      }
+
       const updated = await db.transaction(async (tx) => {
         if (patch.isPkoLinked === true) {
           await tx.update(accounts).set({ isPkoLinked: false });
@@ -298,22 +344,30 @@ export function createApp({
     const input = UpsertSnapshotInputSchema.parse(bodyWithDate);
     const snapDate = input.date;
 
-    const [settings, fxQuote, accountList, activeDebts, existingSnap] = await Promise.all([
+    const todayWarsaw = getWarsawToday();
+
+    const [settings, accountList, activeDebts, existingSnap] = await Promise.all([
       ensureUserSettings(db),
-      fx.getRates(),
       listAccounts(db),
       listDebts(db),
       getSnapshotById(db, snapDate),
     ]);
 
     const validAccountIds = new Set(accountList.map((a) => a.id));
-    const todayWarsaw = getWarsawToday();
 
-    // Every newly saved snapshot stores today's fxRates; preserve historical fxRates if editing a past snapshot that already had stored rates
-    const fxRatesToStore =
+    // Preserve historical fxRates if editing a past snapshot that already had stored rates;
+    // otherwise fetch date-appropriate historical FX rates for backdated snapshots (or live today rates).
+    let fxRatesToStore =
       existingSnap && existingSnap.fxRates && snapDate < todayWarsaw
         ? existingSnap.fxRates
-        : fxQuote.rates;
+        : null;
+    if (!fxRatesToStore) {
+      const fxQuote =
+        snapDate < todayWarsaw && typeof fx.getRatesForDate === 'function'
+          ? await fx.getRatesForDate(snapDate, todayWarsaw)
+          : await fx.getRates();
+      fxRatesToStore = fxQuote.rates;
+    }
 
     const debtsTotalBase = activeDebts
       .filter((d) => d.status === 'active')
@@ -697,12 +751,22 @@ export function createApp({
   app.get(
     '/api/export/json',
     asyncHandler(async (_req, res) => {
-      const [settings, accountList, snapshotList, debtList, milestoneList] = await Promise.all([
+      const [
+        settings,
+        accountList,
+        snapshotList,
+        debtList,
+        milestoneList,
+        pkoTxList,
+        pkoRuleList,
+      ] = await Promise.all([
         ensureUserSettings(db),
         listAccounts(db),
         listSnapshotsWithBalances(db),
         listDebts(db),
         listMilestones(db),
+        listPkoTransactions(db),
+        listPkoRules(db),
       ]);
 
       const today = getWarsawToday();
@@ -717,6 +781,8 @@ export function createApp({
         snapshots: snapshotList,
         debts: debtList,
         milestones: milestoneList,
+        pkoTransactions: pkoTxList,
+        pkoCategoryRules: pkoRuleList,
       };
 
       res.setHeader('Content-Type', 'application/json; charset=utf-8');
@@ -791,6 +857,62 @@ export function createApp({
     })
   );
 
+  app.get(
+    '/api/export/expenses-csv',
+    asyncHandler(async (_req, res) => {
+      const txList = await listPkoTransactions(db);
+      const headers = [
+        'id',
+        'booking_date',
+        'value_date',
+        'merchant_name',
+        'category',
+        'direction',
+        'credit_debit_indicator',
+        'amount_pln',
+        'signed_amount_pln',
+        'is_excluded',
+        'is_manual_override',
+        'is_recurring',
+        'user_note',
+        'raw_counterparty',
+        'raw_remittance',
+        'balance_after_pln',
+      ];
+
+      const lines: string[] = [headers.map(escapeCsvCell).join(',')];
+      for (const tx of txList) {
+        const row = [
+          tx.id,
+          tx.bookingDate,
+          tx.valueDate ?? '',
+          tx.merchantName,
+          tx.category,
+          tx.direction,
+          tx.creditDebitIndicator,
+          tx.amount.toFixed(2),
+          tx.signedAmount.toFixed(2),
+          tx.isExcluded,
+          tx.isManualOverride,
+          tx.isRecurring,
+          tx.userNote ?? '',
+          tx.rawCounterparty ?? '',
+          tx.rawRemittance,
+          tx.balanceAfter !== null ? tx.balanceAfter.toFixed(2) : '',
+        ];
+        lines.push(row.map(escapeCsvCell).join(','));
+      }
+
+      const today = getWarsawToday();
+      res.setHeader('Content-Type', 'text/csv; charset=utf-8');
+      res.setHeader(
+        'Content-Disposition',
+        `attachment; filename="wealthpulse-expenses-${today}.csv"`
+      );
+      res.send(lines.join('\n'));
+    })
+  );
+
   // Unmatched /api/* 404
   app.use('/api', (_req, res) => {
     res.status(404).json({ error: 'API endpoint not found' });
@@ -820,7 +942,12 @@ export function createApp({
     }
 
     console.error('[server] Unhandled error:', err);
-    const message = err instanceof Error ? err.message : 'Internal server error';
+    const message =
+      process.env.NODE_ENV === 'production'
+        ? 'Internal server error'
+        : err instanceof Error
+          ? err.message
+          : 'Internal server error';
     res.status(500).json({ error: message });
   });
 

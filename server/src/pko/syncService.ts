@@ -8,6 +8,7 @@ import {
 } from '../../../shared/dates';
 import {
   cleanPkoRemittanceAndMerchant,
+  extractPkoExecutionDateFromRemittance,
   isPaymentGatewayName,
   matchUserCategoryRule,
   resolveRuleApplicationForIndicator,
@@ -106,11 +107,6 @@ export function normalizeEnableBankingTransactions(
     const bookingDate = normalizeToDateString(raw.booking_date, 'Europe/Warsaw');
     if (!bookingDate) continue;
 
-    const valueDate = normalizeToDateString(
-      raw.value_date ?? raw.transaction_date,
-      'Europe/Warsaw'
-    );
-
     const rawAmtNum = Number(raw.transaction_amount?.amount);
     if (!Number.isFinite(rawAmtNum) || rawAmtNum === 0) continue;
 
@@ -153,6 +149,19 @@ export function normalizeEnableBankingTransactions(
     }
 
     const rawRemittance = remittanceParts.join(' ').replace(/\s+/g, ' ').trim();
+
+    const txDateCandidate = normalizeToDateString(raw.transaction_date, 'Europe/Warsaw');
+    const valDateCandidate = normalizeToDateString(raw.value_date, 'Europe/Warsaw');
+    const remittanceExecDate = extractPkoExecutionDateFromRemittance(
+      rawRemittance,
+      bookingDate
+    );
+
+    const valueDate =
+      (txDateCandidate && txDateCandidate < bookingDate ? txDateCandidate : null) ??
+      remittanceExecDate ??
+      txDateCandidate ??
+      valDateCandidate;
 
     const rawCounterparty =
       indicator === 'DBIT'

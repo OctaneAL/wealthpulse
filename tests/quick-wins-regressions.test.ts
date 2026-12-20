@@ -3,6 +3,7 @@ import request from 'supertest';
 import { evaluateInlineMath } from '../shared/math';
 import {
   cleanPkoRemittanceAndMerchant,
+  resolveEarlierPurchaseDate,
   resolveRuleApplicationForIndicator,
 } from '../shared/pko';
 import { analyzeRecurringAndMerchants } from '../shared/recurringDetector';
@@ -711,5 +712,71 @@ describe('Audit Bug Fixes & Safe Quick Wins Regressions', () => {
     errSpy.mockRestore();
     expect(errRes.status).toBe(500);
     expect(errRes.body.error).toBe('Internal server error');
+  });
+
+  it('resolves actual card purchase date when a PKO hold unblocks days later without altering bookingDate or matching invoice dates', () => {
+    // 1. Enable Banking normalizer prioritizes raw.transaction_date over settlement raw.value_date while keeping bookingDate intact
+    const normalized = normalizeEnableBankingTransactions([
+      {
+        entry_reference: 'CARD-SETTLED-1',
+        status: 'BOOK',
+        booking_date: '2026-12-20',
+        value_date: '2026-12-20',
+        transaction_date: '2026-12-18',
+        credit_debit_indicator: 'DBIT',
+        transaction_amount: { amount: '64.90', currency: 'PLN' },
+        remittance_information: ['Adres: BIEDRONKA WARSZAWA'],
+      },
+      {
+        entry_reference: 'CARD-SETTLED-2',
+        status: 'BOOK',
+        booking_date: '2026-12-20',
+        value_date: '2026-12-20',
+        credit_debit_indicator: 'DBIT',
+        transaction_amount: { amount: '19.50', currency: 'PLN' },
+        remittance_information: [
+          'Lokalizacja: Kraj: POLSKA Miasto: WARSZAWA Adres: ZABKA Z421 Tytuł: 00049281 Płatność kartą 18.12.2026 Nr karty 4251xx1234',
+        ],
+      },
+    ]);
+
+    expect(normalized[0].bookingDate).toBe('2026-12-20');
+    expect(normalized[0].valueDate).toBe('2026-12-18');
+    expect(normalized[1].bookingDate).toBe('2026-12-20');
+    expect(normalized[1].valueDate).toBe('2026-12-18');
+
+    // 2. Retroactively resolves Paid date on already-stored DB rows where valueDate equaled bookingDate
+    expect(
+      resolveEarlierPurchaseDate({
+        bookingDate: '2026-12-20',
+        valueDate: '2026-12-20',
+        rawRemittance: 'Tytuł: Płatność kartą 18.12.2026 GREEN CAFFE NERO',
+      })
+    ).toBe('2026-12-18');
+
+    expect(
+      resolveEarlierPurchaseDate({
+        bookingDate: '2026-12-20',
+        valueDate: '2026-12-18',
+        rawRemittance: 'Adres: ALLEGRO.PL',
+      })
+    ).toBe('2026-12-18');
+
+    // 3. Same-day purchases and bank transfers referencing older invoice dates return null (zero clutter / zero false backdating)
+    expect(
+      resolveEarlierPurchaseDate({
+        bookingDate: '2026-12-20',
+        valueDate: '2026-12-20',
+        rawRemittance: 'Tytuł: Płatność kartą 20.12.2026 BIEDRONKA',
+      })
+    ).toBeNull();
+
+    expect(
+      resolveEarlierPurchaseDate({
+        bookingDate: '2026-12-20',
+        valueDate: '2026-12-20',
+        rawRemittance: 'Faktura FV/12/2026 z dnia 01.12.2026 za usługi',
+      })
+    ).toBeNull();
   });
 });

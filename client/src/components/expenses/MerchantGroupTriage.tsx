@@ -10,6 +10,7 @@ import {
 import { formatDisplayDate } from '@shared/dates';
 import {
   CATEGORY_COLORS,
+  resolveEarlierPurchaseDate,
   type MerchantTriageGroup,
 } from '@shared/pko';
 import type {
@@ -431,6 +432,7 @@ export function MerchantGroupTriage({
               <div className="ml-7 mt-2 border border-[var(--border-subtle)] rounded-xl overflow-hidden divide-y divide-[var(--border-subtle)] bg-[var(--bg-elevated)]/30">
                 {group.transactions.map((tx) => {
                   const txIsIgnored = tx.isExcluded || tx.direction === 'transfer';
+                  const earlierPaidDate = resolveEarlierPurchaseDate(tx);
                   return (
                     <div
                       key={tx.id}
@@ -439,7 +441,9 @@ export function MerchantGroupTriage({
                       <div className="min-w-0 flex-1">
                         <div className="flex items-center gap-2">
                           <span className="font-mono-num text-[11px] text-[var(--text-muted)] shrink-0">
-                            {formatDisplayDate(tx.bookingDate)}
+                            {earlierPaidDate
+                              ? `Paid ${formatDisplayDate(earlierPaidDate, 'short')} · Booked ${formatDisplayDate(tx.bookingDate, 'short')}`
+                              : formatDisplayDate(tx.bookingDate)}
                           </span>
                           <span className="truncate text-[var(--text-secondary)]">
                             {tx.rawRemittance || tx.merchantName}

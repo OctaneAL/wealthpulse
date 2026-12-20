@@ -46,6 +46,7 @@ import {
   groupTransactionsByMerchant,
   isPaymentGatewayName,
   isTransactionNeedsReview,
+  resolveEarlierPurchaseDate,
   type ExpenseTimelineGranularity,
   type ExpenseTimelineMode,
   type MerchantTriageGroup,
@@ -2197,6 +2198,7 @@ export function ExpensesPage() {
                     const canQuickConfirm =
                       !tx.isManualOverride &&
                       (isTransferOrExcluded || tx.category !== 'Other');
+                    const earlierPaidDate = resolveEarlierPurchaseDate(tx);
 
                     return (
                       <div
@@ -2319,7 +2321,19 @@ export function ExpensesPage() {
 
                               <div className="flex flex-wrap items-center gap-2 text-[11px] text-[var(--text-muted)] mt-0.5">
                                 <span className="font-mono-num">
-                                  {formatDisplayDate(tx.bookingDate)}
+                                  {earlierPaidDate ? (
+                                    <span
+                                      title={`Executed on ${earlierPaidDate}; settled by PKO on ${tx.bookingDate}`}
+                                    >
+                                      <span className="text-[var(--text-secondary)]">
+                                        Paid {formatDisplayDate(earlierPaidDate, 'short')}
+                                      </span>
+                                      {' · Booked '}
+                                      {formatDisplayDate(tx.bookingDate)}
+                                    </span>
+                                  ) : (
+                                    formatDisplayDate(tx.bookingDate)
+                                  )}
                                 </span>
                                 {tx.userNote ? (
                                   <span className="text-[var(--text-secondary)] truncate max-w-[300px]">
@@ -2608,13 +2622,18 @@ export function ExpensesPage() {
 
                                 <div className="wp-panel p-2.5 tabular-nums">
                                   <div className="text-[var(--text-muted)]">
-                                    Booking / Value Date
+                                    {earlierPaidDate
+                                      ? 'Paid / Booked Date'
+                                      : 'Booking / Value Date'}
                                   </div>
                                   <div className="font-mono-num text-[var(--text-primary)] mt-0.5">
-                                    {tx.bookingDate}
-                                    {tx.valueDate && tx.valueDate !== tx.bookingDate
-                                      ? ` (${tx.valueDate})`
-                                      : ''}
+                                    {earlierPaidDate
+                                      ? `${earlierPaidDate} → ${tx.bookingDate}`
+                                      : `${tx.bookingDate}${
+                                          tx.valueDate && tx.valueDate !== tx.bookingDate
+                                            ? ` (${tx.valueDate})`
+                                            : ''
+                                        }`}
                                   </div>
                                   {tx.balanceAfter !== null && (
                                     <div className="text-[10px] text-[var(--text-muted)] mt-0.5">

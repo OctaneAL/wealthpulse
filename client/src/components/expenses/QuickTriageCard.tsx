@@ -13,6 +13,7 @@ import {
   CATEGORY_COLORS,
   isPaymentGatewayName,
   isTransactionNeedsReview,
+  resolveEarlierPurchaseDate,
 } from '@shared/pko';
 import type {
   Currency,
@@ -296,7 +297,12 @@ export function QuickTriageCard({
                 </div>
 
                 <div className="text-xs text-[var(--text-secondary)]">
-                  {formatDisplayDate(currentTx.bookingDate)} ({currentTx.bookingDate})
+                  {(() => {
+                    const earlierPaidDate = resolveEarlierPurchaseDate(currentTx);
+                    return earlierPaidDate
+                      ? `Paid ${formatDisplayDate(earlierPaidDate, 'short')} · Booked ${formatDisplayDate(currentTx.bookingDate)} (${currentTx.bookingDate})`
+                      : `${formatDisplayDate(currentTx.bookingDate)} (${currentTx.bookingDate})`;
+                  })()}
                   {currentTx.rawCounterparty ? ` · Counterparty: ${currentTx.rawCounterparty}` : ''}
                 </div>
               </div>

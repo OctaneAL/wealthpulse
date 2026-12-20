@@ -253,6 +253,74 @@ export function cleanPkoRemittanceAndMerchant(
   };
 }
 
+function parsePolishOrIsoDateToken(token: string): string | null {
+  const trimmed = token.trim();
+  if (/^\d{4}-\d{2}-\d{2}$/.test(trimmed)) {
+    return isValidDateString(trimmed) ? trimmed : null;
+  }
+  const dmy = /^(\d{2})[./-](\d{2})[./-](\d{4})$/.exec(trimmed);
+  if (dmy) {
+    const candidate = `${dmy[3]}-${dmy[2]}-${dmy[1]}`;
+    return isValidDateString(candidate) ? candidate : null;
+  }
+  return null;
+}
+
+const PKO_CARD_OR_EXECUTION_DATE_PATTERNS: readonly RegExp[] = [
+  /(?:Data\s+(?:i\s+czas\s+)?(?:transakcji|operacji|wykonania(?:\s+operacji)?)|Czas\s+wykonania)\s*:?\s*(\d{4}-\d{2}-\d{2}|\d{2}[./-]\d{2}[./-]\d{4})\b/i,
+  /(?:Płatność\s+kartą|Platnosc\s+karta|Płatność\s+zbliżeniowa|Platnosc\s+zblizeniowa|Wypłata\s+z\s+bankomatu|Wyplata\s+z\s+bankomatu|Płatność\s+BLIK|Platnosc\s+BLIK|Płatność\s+web\s*-\s*kod\s+mobilny|Platnosc\s+web\s*-\s*kod\s+mobilny|Zakup\s+przy\s+u[żz]yciu\s+kodu\s+mobilnego)\s*:?\s*(\d{4}-\d{2}-\d{2}|\d{2}[./-]\d{2}[./-]\d{4})\b/i,
+];
+
+/**
+ * Extracts an explicit card-swipe / ATM / BLIK execution date (`'YYYY-MM-DD'`) from a PKO BP
+ * remittance string when it strictly precedes `bookingDate` by 1..30 days.
+ * Never matches arbitrary invoice dates (`"Faktura z dnia 01.12.2026"`).
+ */
+export function extractPkoExecutionDateFromRemittance(
+  rawRemittance: string | null | undefined,
+  bookingDate: string
+): string | null {
+  if (!rawRemittance || !isValidDateString(bookingDate)) return null;
+
+  for (const pattern of PKO_CARD_OR_EXECUTION_DATE_PATTERNS) {
+    const match = pattern.exec(rawRemittance);
+    if (!match?.[1]) continue;
+    const parsed = parsePolishOrIsoDateToken(match[1]);
+    if (!parsed) continue;
+    const lagDays = diffCalendarDays(parsed, bookingDate);
+    if (lagDays >= 1 && lagDays <= 30) {
+      return parsed;
+    }
+  }
+
+  return null;
+}
+
+/**
+ * Returns the actual earlier purchase/operation date (`'YYYY-MM-DD'`) when a PKO transaction
+ * settled 1..30 days after the purchase (e.g. a card hold unblocking 2 days later),
+ * or `null` when purchase date and booking date are the same day.
+ */
+export function resolveEarlierPurchaseDate(
+  tx: Pick<PkoTransaction, 'bookingDate' | 'valueDate' | 'rawRemittance'>
+): string | null {
+  if (!isValidDateString(tx.bookingDate)) return null;
+
+  // 1. Prefer explicit card/execution date in PKO remittance (works retroactively even if stored valueDate === bookingDate)
+  const fromRemittance = extractPkoExecutionDateFromRemittance(tx.rawRemittance, tx.bookingDate);
+  if (fromRemittance) return fromRemittance;
+
+  // 2. Fall back to stored valueDate / transaction_date when strictly 1..30 days earlier than bookingDate
+  if (tx.valueDate && isValidDateString(tx.valueDate)) {
+    const lagDays = diffCalendarDays(tx.valueDate, tx.bookingDate);
+    if (lagDays >= 1 && lagDays <= 30) {
+      return tx.valueDate;
+    }
+  }
+
+  return null;
+}
+
 /**
  * Matches a transaction against user-defined substring rules (`pko_category_rules`).
  * Longest (most specific) matchPattern takes precedence on ties.

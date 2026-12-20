@@ -779,4 +779,61 @@ describe('Audit Bug Fixes & Safe Quick Wins Regressions', () => {
       })
     ).toBeNull();
   });
+
+  it('never overwrites real local business names with "Mobil", "Apple Store", or "Google" on phone/wallet payments', () => {
+    // 1. Local cafe paid via Mobile / Visa Mobile / Apple Pay keeps its real business name instead of turning into "Mobil"
+    const mobileWalletRemittance =
+      'Lokalizacja: Kraj: POLSKA Miasto: WARSZAWA Adres: KAWIARNIA DOBRA KARMA Tytuł: 00049281 Płatność zbliżeniowa Mobile 18.12.2026 Visa Mobile Apple Pay';
+    const cleaned = cleanPkoRemittanceAndMerchant(mobileWalletRemittance, null);
+    expect(cleaned.merchantName).toBe('Kawiarnia Dobra Karma');
+
+    const detResult = categorizePolishPkoDeterministically({
+      id: 'tx-local-cafe-mobile',
+      bookingDate: '2026-12-20',
+      amount: 34.5,
+      creditDebitIndicator: 'DBIT',
+      fallbackMerchantName: cleaned.merchantName,
+      rawCounterparty: null,
+      rawRemittance: mobileWalletRemittance,
+    });
+    expect(detResult.merchantName).toBe('Kawiarnia Dobra Karma');
+    expect(detResult.merchantName).not.toBe('Mobil');
+    expect(detResult.category).not.toBe('Transport & Fuel');
+
+    // 2. Local bakery paid via Google Pay does not turn into "Google" subscription
+    const googlePayRemittance =
+      'Lokalizacja: Kraj: POLSKA Miasto: KRAKOW Adres: CUKIERNIA MALINOWA Tytuł: Płatność zbliżeniowa Google Pay';
+    const cleanedGpay = cleanPkoRemittanceAndMerchant(googlePayRemittance, null);
+    const gpayResult = categorizePolishPkoDeterministically({
+      id: 'tx-local-bakery-gpay',
+      bookingDate: '2026-12-20',
+      amount: 28.0,
+      creditDebitIndicator: 'DBIT',
+      fallbackMerchantName: cleanedGpay.merchantName,
+      rawCounterparty: null,
+      rawRemittance: googlePayRemittance,
+    });
+    expect(gpayResult.merchantName).toBe('Cukiernia Malinowa');
+    expect(gpayResult.category).not.toBe('Subscriptions & Digital');
+
+    // 3. Generic "Mobile" counterparty label still looks through to Adres: real business name
+    const genericMobileCounterparty = cleanPkoRemittanceAndMerchant(
+      'Lokalizacja: Kraj: POLSKA Miasto: WROCLAW Adres: BARBER STUDIO MAREK Tytuł: Płatność mobilna',
+      'Mobile'
+    );
+    expect(genericMobileCounterparty.merchantName).toBe('Barber Studio Marek');
+
+    // 4. Payment gateway ("PayPro S.A.") still looks through remittance into real OSM brand ("Wólczanka")
+    const gatewayWolczanka = categorizePolishPkoDeterministically({
+      id: 'tx-gateway-wolczanka',
+      bookingDate: '2026-12-20',
+      amount: 199,
+      creditDebitIndicator: 'DBIT',
+      fallbackMerchantName: 'PayPro S.A.',
+      rawCounterparty: 'PayPro S.A.',
+      rawRemittance: 'Tytuł: P24-123456 WOLCZANKA',
+    });
+    expect(gatewayWolczanka.merchantName).toBe('Wólczanka');
+    expect(gatewayWolczanka.category).toBe('Shopping & Gear');
+  });
 });

@@ -135,13 +135,18 @@ function stripPkoBoilerplate(input: string): string {
   s = s.replace(/Tytul\s*:\s*/gi, ' ');
   s = s.replace(/Płatność\s+web\s*-\s*kod\s+mobilny/gi, ' ');
   s = s.replace(/Platnosc\s+web\s*-\s*kod\s+mobilny/gi, ' ');
-  s = s.replace(/Zakup\s+przy\s+użyciu\s+kodu\s+mobilnego/gi, ' ');
-  s = s.replace(/Zakup\s+przy\s+uzyciu\s+kodu\s+mobilnego/gi, ' ');
+  s = s.replace(/(?:Zakup|Płatność|Platnosc)\s+przy\s+u[żz]yciu\s+(?:kodu\s+mobilnego|telefonu|karty)/gi, ' ');
   s = s.replace(/Przelew\s+na\s+telefon\s+przychodz[ąa]cy\s*(?:zewn[ęe]trzny|wewn[ęe]trzny)?/gi, ' ');
   s = s.replace(/Przelew\s+na\s+telefon\s+wychodz[ąa]cy/gi, ' ');
   s = s.replace(/Płatność\s+kartą/gi, ' ');
   s = s.replace(/Platnosc\s+karta/gi, ' ');
-  s = s.replace(/Płatność\s+zbliżeniowa/gi, ' ');
+  s = s.replace(/Płatność\s+zbliżeniowa(?:\s+(?:telefonem|kartą|mobilna))?/gi, ' ');
+  s = s.replace(/Platnosc\s+zblizeniowa(?:\s+(?:telefonem|karta|mobilna))?/gi, ' ');
+  s = s.replace(/Płatność\s+mobilna/gi, ' ');
+  s = s.replace(/Platnosc\s+mobilna/gi, ' ');
+  s = s.replace(/(?:-\s*)?\bkod\s+mobilny\b/gi, ' ');
+  s = s.replace(/(?:-\s*)?\burz[ąa]dzenie\s+mobilne\b/gi, ' ');
+  s = s.replace(/\b(?:Apple\s*Pay|Google\s*Pay|Garmin\s*Pay|Samsung\s*Pay|Xiaomi\s*Pay|Visa\s+Mobile)\b/gi, ' ');
   s = s.replace(/Płatność\s+BLIK/gi, ' ');
   s = s.replace(/Platnosc\s+BLIK/gi, ' ');
   s = s.replace(/Wypłata\s+z\s+bankomatu/gi, 'ATM Withdrawal ');
@@ -208,7 +213,9 @@ export function cleanPkoRemittanceAndMerchant(
 
   const counterpartyIsGenericBank =
     !counterparty ||
-    /^(?:PKO\s+BANK\s+POLSKI|PKO\s+BP|BANK\s+PKO)$/i.test(counterparty);
+    !cleanedCounterparty ||
+    /^(?:PKO\s+BANK\s+POLSKI|PKO\s+BP|BANK\s+PKO|MOBILE|BLIK|KARTA)$/i.test(counterparty) ||
+    /^(?:PKO\s+BANK\s+POLSKI|PKO\s+BP|BANK\s+PKO|MOBILE|BLIK|KARTA)$/i.test(cleanedCounterparty);
 
   const counterpartyIsGateway = isPaymentGatewayName(counterparty);
 
@@ -222,8 +229,8 @@ export function cleanPkoRemittanceAndMerchant(
           ? cleanedRemittance
           : '';
     chosen = nonGatewayCandidate || cleanedCounterparty || counterparty;
-  } else if (!counterpartyIsGenericBank && counterparty.length >= 2) {
-    chosen = cleanedCounterparty || counterparty;
+  } else if (!counterpartyIsGenericBank && cleanedCounterparty.length >= 2) {
+    chosen = cleanedCounterparty;
   } else if (posAddressMerchant.length >= 2) {
     chosen = posAddressMerchant;
   } else if (cleanedRemittance.length >= 2) {

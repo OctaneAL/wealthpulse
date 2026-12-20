@@ -1,7 +1,10 @@
 import 'dotenv/config';
 import { createApp } from './app';
 import { closeDb, getDb, runMigrations } from './db/client';
-import { startPkoDailyCron } from './pko/syncService';
+import {
+  repairMisclassifiedMobilTransactions,
+  startPkoDailyCron,
+} from './pko/syncService';
 import { ensureUserSettings } from './repository';
 
 async function bootstrap() {
@@ -29,6 +32,9 @@ async function bootstrap() {
   const app = createApp({ db });
   const server = app.listen(port, host, () => {
     console.log(`[wealthpulse] Server listening on http://${host}:${port}`);
+    void repairMisclassifiedMobilTransactions(db).catch((err) => {
+      console.warn('[wealthpulse] Background "Mobil" merchant repair skipped:', err);
+    });
   });
 
   const shutdown = async (signal: string) => {

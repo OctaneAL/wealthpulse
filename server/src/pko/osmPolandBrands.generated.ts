@@ -1282,10 +1282,6 @@ export const OSM_POLAND_BRAND_INDEX: Readonly<Record<string, CompactOsmBrandTupl
     "Chanel",
     "Shopping & Gear"
   ],
-  "change": [
-    "Change",
-    "Shopping & Gear"
-  ],
   "change lingerie": [
     "Change Lingerie",
     "Shopping & Gear"
@@ -1948,10 +1944,6 @@ export const OSM_POLAND_BRAND_INDEX: Readonly<Record<string, CompactOsmBrandTupl
   "dolcezza": [
     "Dolcezza",
     "Shopping & Gear"
-  ],
-  "dollar": [
-    "Dollar Car Rental",
-    "Transport & Fuel"
   ],
   "dollar car rental": [
     "Dollar Car Rental",
@@ -4864,10 +4856,6 @@ export const OSM_POLAND_BRAND_INDEX: Readonly<Record<string, CompactOsmBrandTupl
     "Mobil Mart",
     "Groceries"
   ],
-  "mobile": [
-    "Mobil",
-    "Transport & Fuel"
-  ],
   "moevenpick": [
     "Mövenpick",
     "Entertainment & Travel"
@@ -7142,11 +7130,6 @@ export const OSM_POLAND_BRAND_INDEX: Readonly<Record<string, CompactOsmBrandTupl
     "Swissôtel",
     "Entertainment & Travel"
   ],
-  "switch": [
-    "Switch",
-    "Subscriptions & Digital",
-    1
-  ],
   "swtch": [
     "SWTCH",
     "Transport & Fuel"
@@ -7708,10 +7691,6 @@ export const OSM_POLAND_BRAND_INDEX: Readonly<Record<string, CompactOsmBrandTupl
   "twoje linie kolejowe": [
     "PKP Intercity",
     "Transport & Fuel"
-  ],
-  "typo": [
-    "Typo",
-    "Shopping & Gear"
   ],
   "tyskie linie trolejbusowe": [
     "Tyskie Linie Trolejbusowe",

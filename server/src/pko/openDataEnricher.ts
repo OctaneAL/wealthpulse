@@ -88,6 +88,15 @@ function isAmbiguousSingleTokenOsmFalsePositive(
   tokens: readonly string[],
   idx: number
 ): boolean {
+  if (foldedToken === 'mobile' || foldedToken === 'mobil') {
+    return true;
+  }
+  if (foldedToken === 'apple' || foldedToken === 'google') {
+    const next = idx + 1 < tokens.length ? foldPolishDiacritics(tokens[idx + 1]) : '';
+    if (next === 'pay' || next === 'wallet') {
+      return true;
+    }
+  }
   if (foldedToken === 'netto') {
     const prev = idx > 0 ? foldPolishDiacritics(tokens[idx - 1]) : '';
     const next = idx + 1 < tokens.length ? foldPolishDiacritics(tokens[idx + 1]) : '';
@@ -130,15 +139,23 @@ function scanTokensAgainstOsmIndex(tokens: readonly string[]): OsmBrandMatch | n
 
 /**
  * Offline 0-ms lookup against 2,000+ Poland & Global brands compiled from OpenStreetMap `name-suggestion-index`.
- * Prioritizes cleaned merchantName & counterparty before falling back to stripped remittance tokens.
+ * Prioritizes cleaned merchantName & counterparty, and only scans full remittance text when the merchant
+ * is generic or a payment gateway (never letting stray remittance words clobber a real extracted business name).
  */
 export function matchOsmPolandBrandIndex(
   merchantName: string,
   rawCounterparty?: string | null,
   rawRemittance?: string | null
 ): OsmBrandMatch | null {
-  if (merchantName && !isPaymentGatewayName(merchantName)) {
-    const merchantHit = scanTokensAgainstOsmIndex(tokenizeMerchantPhrase(merchantName));
+  const trimmedMerchant = (merchantName || '').trim();
+  const merchantIsGenericOrGateway =
+    !trimmedMerchant ||
+    trimmedMerchant === 'PKO Transaction' ||
+    trimmedMerchant === 'Unknown Merchant' ||
+    isPaymentGatewayName(trimmedMerchant);
+
+  if (!merchantIsGenericOrGateway) {
+    const merchantHit = scanTokensAgainstOsmIndex(tokenizeMerchantPhrase(trimmedMerchant));
     if (merchantHit) return merchantHit;
   }
 
@@ -150,9 +167,32 @@ export function matchOsmPolandBrandIndex(
   }
 
   if (rawRemittance) {
-    const { cleanedRemittance } = cleanPkoRemittanceAndMerchant(rawRemittance, null);
-    const remHit = scanTokensAgainstOsmIndex(tokenizeMerchantPhrase(cleanedRemittance));
-    if (remHit) return remHit;
+    // 1. If remittance contains an explicit POS `Adres:` merchant segment, scanning that store segment is safe
+    const adresMatch =
+      /Adres\s*:\s*(.+?)(?=\s+(?:Tytuł|Tytul|Data|Nr karty|Kwota|Kurs|Numer)\s*:|$)/i.exec(
+        rawRemittance
+      );
+    if (adresMatch?.[1]) {
+      const { merchantName: cleanedAdres } = cleanPkoRemittanceAndMerchant(
+        `Adres: ${adresMatch[1]}`,
+        null
+      );
+      if (
+        cleanedAdres &&
+        cleanedAdres !== 'PKO Transaction' &&
+        !isPaymentGatewayName(cleanedAdres)
+      ) {
+        const adresHit = scanTokensAgainstOsmIndex(tokenizeMerchantPhrase(cleanedAdres));
+        if (adresHit) return adresHit;
+      }
+    }
+
+    // 2. Only scan full cleanedRemittance (`Tytuł:` etc.) when merchantName is generic or a payment gateway!
+    if (merchantIsGenericOrGateway) {
+      const { cleanedRemittance } = cleanPkoRemittanceAndMerchant(rawRemittance, null);
+      const remHit = scanTokensAgainstOsmIndex(tokenizeMerchantPhrase(cleanedRemittance));
+      if (remHit) return remHit;
+    }
   }
 
   return null;

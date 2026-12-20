@@ -882,29 +882,15 @@ async function buildUserFewShotExamples(
  * - `scope = 'only_other'` re-analyzes only unverified rows currently in `'Other'`.
  * - Strictly preserves every user-verified (`isManualOverride === true`) row.
  */
-export async function reanalyzePkoTransactions(
+async function reanalyzeCandidateRows(
   db: AppDb,
-  scope: 'all_unverified' | 'only_other' = 'all_unverified',
+  candidates: Array<typeof pkoTransactions.$inferSelect>,
+  scope: 'all_unverified' | 'only_other',
   customCategorizer?: (
     items: readonly CategorizerInputItem[],
     userExamples: readonly UserCategorizationExample[]
   ) => Promise<CategorizerOutputItem[]>
 ): Promise<ReanalyzePkoTransactionsResponse> {
-  const rules = await listPkoRules(db);
-  const userExamples = await buildUserFewShotExamples(db, rules);
-
-  const candidates = await db
-    .select()
-    .from(pkoTransactions)
-    .where(
-      scope === 'only_other'
-        ? and(
-            eq(pkoTransactions.isManualOverride, false),
-            eq(pkoTransactions.category, 'Other')
-          )
-        : eq(pkoTransactions.isManualOverride, false)
-    );
-
   if (candidates.length === 0) {
     return {
       scope,
@@ -916,6 +902,9 @@ export async function reanalyzePkoTransactions(
       stillNeedsReviewCount: 0,
     };
   }
+
+  const rules = await listPkoRules(db);
+  const userExamples = await buildUserFewShotExamples(db, rules);
 
   interface PendingRowUpdate {
     id: string;
@@ -1062,6 +1051,65 @@ export async function reanalyzePkoTransactions(
     fallbackCategorizedCount,
     stillNeedsReviewCount,
   };
+}
+
+export async function reanalyzePkoTransactions(
+  db: AppDb,
+  scope: 'all_unverified' | 'only_other' = 'all_unverified',
+  customCategorizer?: (
+    items: readonly CategorizerInputItem[],
+    userExamples: readonly UserCategorizationExample[]
+  ) => Promise<CategorizerOutputItem[]>
+): Promise<ReanalyzePkoTransactionsResponse> {
+  const candidates = await db
+    .select()
+    .from(pkoTransactions)
+    .where(
+      scope === 'only_other'
+        ? and(
+            eq(pkoTransactions.isManualOverride, false),
+            eq(pkoTransactions.category, 'Other')
+          )
+        : eq(pkoTransactions.isManualOverride, false)
+    );
+
+  return reanalyzeCandidateRows(db, candidates, scope, customCategorizer);
+}
+
+/**
+ * Idempotent self-heal for unverified transactions previously mislabelled as `"Mobil"` / `"Mobile"`
+ * due to the OpenStreetMap `"mobile" -> "Mobil"` typo alias matching PKO phone/wallet payment notes.
+ * Strictly ignores any user-verified (`isManualOverride === true`) rows.
+ */
+export async function repairMisclassifiedMobilTransactions(
+  db: AppDb,
+  customCategorizer?: (
+    items: readonly CategorizerInputItem[],
+    userExamples: readonly UserCategorizationExample[]
+  ) => Promise<CategorizerOutputItem[]>
+): Promise<number> {
+  const candidates = await db
+    .select()
+    .from(pkoTransactions)
+    .where(
+      and(
+        eq(pkoTransactions.isManualOverride, false),
+        inArray(pkoTransactions.merchantName, ['Mobil', 'Mobile'])
+      )
+    );
+
+  if (candidates.length === 0) return 0;
+
+  const res = await reanalyzeCandidateRows(
+    db,
+    candidates,
+    'all_unverified',
+    customCategorizer
+  );
+  console.log(
+    `[pko] Auto-repaired ${res.updatedCount} unverified "Mobil" transaction(s) with real merchant names.`
+  );
+  return res.updatedCount;
 }
 
 export class SyncAlreadyRunningError extends Error {

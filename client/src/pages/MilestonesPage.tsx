@@ -2,6 +2,7 @@ import React, { useMemo, useState } from 'react';
 import {
   ArrowDown,
   ArrowUp,
+  CalendarClock,
   CheckCircle2,
   Circle,
   Edit2,
@@ -9,10 +10,12 @@ import {
   Sparkles,
   Target,
   Trash2,
+  TrendingUp,
 } from 'lucide-react';
 import { sortSnapshotsAsc } from '@shared/analytics';
-import { formatDisplayDate } from '@shared/dates';
+import { formatDisplayDate, getTodayInTimeZone } from '@shared/dates';
 import { computeSnapshotValuation, convertCurrency } from '@shared/fx';
+import { computeDeterministicMilestoneAnalysis } from '@shared/milestones';
 import {
   CURRENCIES,
   type Currency,
@@ -33,6 +36,7 @@ import { cn } from '../lib/utils';
 
 export function MilestonesPage() {
   const {
+    settings,
     milestones,
     snapshots,
     accounts,
@@ -56,7 +60,9 @@ export function MilestonesPage() {
   const [submitting, setSubmitting] = useState(false);
 
   const [analyzing, setAnalyzing] = useState(false);
-  const [analysis, setAnalysis] = useState<MilestoneAnalysisResponse | null>(null);
+  const [aiAnalysis, setAiAnalysis] = useState<MilestoneAnalysisResponse | null>(null);
+
+  const todayWarsaw = useMemo(() => getTodayInTimeZone('Europe/Warsaw'), []);
 
   const orderedMilestones = useMemo(
     () => [...milestones].sort((a, b) => a.sortOrder - b.sortOrder),
@@ -69,6 +75,25 @@ export function MilestonesPage() {
     if (!latest) return 0;
     return computeSnapshotValuation(latest, accounts, baseCurrency, fx.rates).netWorth;
   }, [accounts, baseCurrency, fx.rates, snapshots]);
+
+  // Automatic deterministic projections on every render (no button click needed)
+  const liveDeterministic = useMemo(
+    () =>
+      computeDeterministicMilestoneAnalysis({
+        accounts,
+        snapshots,
+        milestones: orderedMilestones,
+        baseCurrency,
+        latestRates: fx.rates,
+        todayDate: todayWarsaw,
+      }),
+    [accounts, baseCurrency, fx.rates, orderedMilestones, snapshots, todayWarsaw]
+  );
+
+  const liveProjectionById = useMemo(
+    () => new Map(liveDeterministic.projections.map((p) => [p.milestoneId, p])),
+    [liveDeterministic.projections]
+  );
 
   const openCreate = () => {
     setEditing(null);
@@ -145,7 +170,7 @@ export function MilestonesPage() {
     setAnalyzing(true);
     try {
       const res = await api.analyzeMilestones();
-      setAnalysis(res);
+      setAiAnalysis(res);
     } catch (err) {
       pushToast(err instanceof Error ? err.message : 'Analysis failed', 'error');
     } finally {
@@ -153,13 +178,15 @@ export function MilestonesPage() {
     }
   };
 
+  const geminiConfigured = Boolean(settings?.geminiConfigured);
+
   return (
     <div className="space-y-6">
       <div className="flex flex-wrap items-center justify-between gap-3">
         <div>
           <h1 className="text-xl font-semibold tracking-tight">Wealth Milestones</h1>
           <p className="text-xs text-[var(--text-secondary)] mt-0.5">
-            Reorderable targets · Accomplishment tracking · Real-savings ETA projections
+            Live real-savings ETAs · Required monthly pace · Reorderable wealth targets
           </p>
         </div>
 
@@ -171,7 +198,13 @@ export function MilestonesPage() {
             onClick={() => void handleAnalyze()}
           >
             <Sparkles className="w-4 h-4 text-[var(--accent-primary)]" />
-            <span>{analyzing ? 'Analyzing...' : 'Analyze Velocity & ETAs'}</span>
+            <span>
+              {analyzing
+                ? 'Analyzing...'
+                : geminiConfigured
+                  ? 'AI Strategy Commentary'
+                  : 'Velocity Summary'}
+            </span>
           </Button>
           <Button id="add-milestone-btn" variant="primary" onClick={openCreate}>
             <Plus className="w-4 h-4" />
@@ -180,16 +213,58 @@ export function MilestonesPage() {
         </div>
       </div>
 
-      {/* AI / Deterministic Analysis Card */}
-      {analysis && (
+      {/* Live Trailing Real Velocity Banner */}
+      {snapshots.length >= 2 && (
+        <Card className="p-4 flex flex-wrap items-center justify-between gap-3 text-xs">
+          <div className="flex items-center gap-2.5">
+            <div className="w-8 h-8 rounded-lg bg-[var(--accent-primary-soft)] flex items-center justify-center shrink-0">
+              <TrendingUp className="w-4 h-4 text-[var(--accent-primary)]" />
+            </div>
+            <div>
+              <div className="font-semibold text-[var(--text-primary)]">
+                Live Trailing Real Savings Velocity (FX-Stripped)
+              </div>
+              <div className="text-[11px] text-[var(--text-muted)]">
+                Used automatically to project ETAs and deadline pace across every active target below
+              </div>
+            </div>
+          </div>
+
+          <div className="font-mono-num text-sm font-bold">
+            <span
+              className={cn(
+                liveDeterministic.monthlyRealVelocityBase > 0
+                  ? 'text-[var(--positive)]'
+                  : liveDeterministic.monthlyRealVelocityBase < 0
+                    ? 'text-[var(--negative)]'
+                    : 'text-[var(--text-primary)]'
+              )}
+            >
+              <MoneyValue
+                amount={liveDeterministic.monthlyRealVelocityBase}
+                currency={baseCurrency}
+                signed
+              />
+            </span>
+            <span className="text-xs font-normal text-[var(--text-muted)]"> / month</span>
+          </div>
+        </Card>
+      )}
+
+      {/* Optional AI Strategy Commentary Card */}
+      {aiAnalysis && (
         <Card className="p-5 space-y-3 border-[var(--border-strong)]">
           <div className="flex flex-wrap items-center justify-between gap-2">
             <div className="flex items-center gap-2">
               <Sparkles className="w-4 h-4 text-[var(--accent-primary)]" />
-              <h2 className="text-sm font-semibold">Milestone Velocity Forecast</h2>
+              <h2 className="text-sm font-semibold">
+                {aiAnalysis.source === 'gemini'
+                  ? 'AI Strategy Commentary'
+                  : 'Deterministic Velocity Summary'}
+              </h2>
             </div>
-            <Badge tone={analysis.source === 'gemini' ? 'positive' : 'fx'}>
-              {analysis.source === 'gemini' ? 'Gemini 2.5 Flash' : 'Deterministic Math'}
+            <Badge tone={aiAnalysis.source === 'gemini' ? 'positive' : 'fx'}>
+              {aiAnalysis.source === 'gemini' ? 'Gemini 2.5 Flash' : 'Deterministic Math'}
             </Badge>
           </div>
 
@@ -199,7 +274,7 @@ export function MilestonesPage() {
               privacyBlur && 'privacy-blur'
             )}
           >
-            {analysis.summary}
+            {aiAnalysis.summary}
           </p>
 
           <ul
@@ -208,7 +283,7 @@ export function MilestonesPage() {
               privacyBlur && 'privacy-blur'
             )}
           >
-            {analysis.insights.map((ins, i) => (
+            {aiAnalysis.insights.map((ins, i) => (
               <li key={i}>{ins}</li>
             ))}
           </ul>
@@ -239,7 +314,9 @@ export function MilestonesPage() {
                 ? Math.min(100, Math.max(0, (nwInGoalCur / m.targetAmount) * 100))
                 : 100;
             const remaining = Math.max(0, m.targetAmount - nwInGoalCur);
-            const projected = analysis?.projections.find((p) => p.milestoneId === m.id);
+            const projected =
+              aiAnalysis?.projections.find((p) => p.milestoneId === m.id) ??
+              liveProjectionById.get(m.id);
 
             return (
               <Card
@@ -279,9 +356,19 @@ export function MilestonesPage() {
                         ) : idx === orderedMilestones.findIndex((x) => !x.isAccomplished) ? (
                           <Badge tone="fx">Active Focus</Badge>
                         ) : null}
+
+                        {!m.isAccomplished &&
+                          projected?.onTrackForTargetDate !== null &&
+                          projected?.onTrackForTargetDate !== undefined && (
+                            <Badge
+                              tone={projected.onTrackForTargetDate ? 'positive' : 'amber'}
+                            >
+                              {projected.onTrackForTargetDate ? 'On Track' : 'Behind Pace'}
+                            </Badge>
+                          )}
                       </div>
 
-                      <div className="text-xs text-[var(--text-secondary)] mt-1 flex flex-wrap items-center gap-3">
+                      <div className="text-xs text-[var(--text-secondary)] mt-1 flex flex-wrap items-center gap-3 tabular-nums">
                         <span>
                           Target:{' '}
                           <strong className="text-[var(--text-primary)]">
@@ -291,11 +378,33 @@ export function MilestonesPage() {
                         {m.targetDate && (
                           <span>Deadline: {formatDisplayDate(m.targetDate)}</span>
                         )}
-                        {projected?.projectedDate && !m.isAccomplished && (
-                          <span className="text-[var(--accent-primary)] font-medium">
-                            Projected ETA: {formatDisplayDate(projected.projectedDate)}
+                        {!m.isAccomplished && remaining > 0.01 && projected?.projectedDate && (
+                          <span className="inline-flex items-center gap-1 text-[var(--accent-primary)] font-medium">
+                            <CalendarClock className="w-3.5 h-3.5" />
+                            <span>
+                              Projected ETA: {formatDisplayDate(projected.projectedDate)}
+                              {projected.monthsEstimated !== null &&
+                              projected.monthsEstimated > 0
+                                ? ` (~${projected.monthsEstimated} mo)`
+                                : ''}
+                            </span>
                           </span>
                         )}
+                        {!m.isAccomplished &&
+                          remaining > 0.01 &&
+                          projected?.requiredMonthlyInBase !== null &&
+                          projected?.requiredMonthlyInBase !== undefined && (
+                            <span className="text-[var(--text-muted)]">
+                              Required pace:{' '}
+                              <strong className="text-[var(--text-secondary)]">
+                                <MoneyValue
+                                  amount={projected.requiredMonthlyInBase}
+                                  currency={baseCurrency}
+                                />
+                                /mo
+                              </strong>
+                            </span>
+                          )}
                       </div>
                     </div>
                   </div>

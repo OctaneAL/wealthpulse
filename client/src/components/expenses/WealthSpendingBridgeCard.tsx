@@ -1,8 +1,8 @@
 import React, { useMemo, useState } from 'react';
 import { Link } from 'react-router-dom';
-import { ArrowLeftRight, ArrowUpRight, Scale } from 'lucide-react';
-import { extractAvailableExpensePeriods } from '@shared/pko';
-import { computeWealthSpendingBridge } from '@shared/spendingIntelligence';
+import { ArrowLeftRight, ArrowUpRight, Clock, Scale, TrendingUp } from 'lucide-react';
+import { extractAvailableExpensePeriods } from '@shared/expenseAnalytics';
+import { computeWealthSpendingBridge } from '@shared/wealthBridges';
 import type {
   Account,
   Currency,
@@ -87,7 +87,36 @@ export function WealthSpendingBridgeCard({
           <h2 className="text-sm font-semibold">
             Wealth ↔ Spending Reconciliation · {bridge.monthLabel}
           </h2>
-          <Badge tone="neutral">Read-Only Bridge</Badge>
+          <Badge tone="neutral">4-Way Bridge</Badge>
+          {bridge.available && (
+            <span className="text-xs text-[var(--text-secondary)] tabular-nums">
+              Real NW Growth:{' '}
+              <strong
+                className={cn(
+                  'font-mono-num',
+                  bridge.realNetWorthGrowthBase >= 0
+                    ? 'text-[var(--positive)]'
+                    : 'text-[var(--negative)]'
+                )}
+              >
+                <MoneyValue
+                  amount={bridge.realNetWorthGrowthBase}
+                  currency={baseCurrency}
+                  signed
+                />
+              </strong>{' '}
+              <span className="text-[11px] text-[var(--text-muted)]">
+                ({bridge.startSnapshotDate} → {bridge.endSnapshotDate} · FX:{' '}
+                <MoneyValue
+                  amount={bridge.fxImpactBase}
+                  currency={baseCurrency}
+                  signed
+                  compact
+                />
+                )
+              </span>
+            </span>
+          )}
         </div>
 
         <div className="flex items-center gap-2">
@@ -132,7 +161,7 @@ export function WealthSpendingBridgeCard({
         </div>
       ) : (
         <>
-          <div className="grid grid-cols-1 sm:grid-cols-3 gap-3">
+          <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-3">
             {/* 1. PKO Net Cashflow */}
             <div className="wp-panel p-3.5 space-y-1">
               <div className="text-[11px] text-[var(--text-secondary)] flex items-center justify-between">
@@ -165,60 +194,86 @@ export function WealthSpendingBridgeCard({
               </div>
             </div>
 
-            {/* 2. Real Net Worth Growth (FX-Adjusted) */}
+            {/* 2. PKO Net Transfers Out */}
             <div className="wp-panel p-3.5 space-y-1">
               <div className="text-[11px] text-[var(--text-secondary)] flex items-center justify-between">
-                <span>Real Net Worth Growth</span>
-                <span className="text-[10px] text-[var(--text-muted)]">FX-Adjusted</span>
-              </div>
-              <div
-                className={cn(
-                  'text-lg font-bold font-mono-num',
-                  bridge.realNetWorthGrowthBase >= 0
-                    ? 'text-[var(--positive)]'
-                    : 'text-[var(--negative)]'
-                )}
-              >
-                <MoneyValue
-                  amount={bridge.realNetWorthGrowthBase}
-                  currency={baseCurrency}
-                  signed
-                />
-              </div>
-              <div className="text-[10px] text-[var(--text-muted)] tabular-nums">
-                Snapshots {bridge.startSnapshotDate} → {bridge.endSnapshotDate} (FX:{' '}
-                <MoneyValue
-                  amount={bridge.fxImpactBase}
-                  currency={baseCurrency}
-                  signed
-                  compact
-                />
-                )
-              </div>
-            </div>
-
-            {/* 3. Unexplained / Non-PKO Delta */}
-            <div className="wp-panel p-3.5 space-y-1">
-              <div className="text-[11px] text-[var(--text-secondary)] flex items-center justify-between">
-                <span>Non-PKO / Market Delta</span>
+                <span>PKO Net Transfers Out</span>
                 <ArrowLeftRight className="w-3 h-3 text-[var(--text-muted)]" />
               </div>
-              <div
-                className={cn(
-                  'text-lg font-bold font-mono-num',
-                  bridge.nonPkoDeltaBase >= 0
-                    ? 'text-[#38bdf8]'
-                    : 'text-amber-400'
-                )}
-              >
+              <div className="text-lg font-bold font-mono-num text-[var(--text-primary)]">
                 <MoneyValue
-                  amount={bridge.nonPkoDeltaBase}
+                  amount={bridge.pkoNetTransfersOutBase}
                   currency={baseCurrency}
                   signed
                 />
               </div>
               <div className="text-[10px] text-[var(--text-muted)]">
-                Real NW Growth − PKO Cashflow
+                Moved to brokers / own accounts
+              </div>
+            </div>
+
+            {/* 3. Timing / Card Holds */}
+            <div className="wp-panel p-3.5 space-y-1">
+              <div className="text-[11px] text-[var(--text-secondary)] flex items-center justify-between">
+                <span>Timing / Card Holds</span>
+                <Clock className="w-3 h-3 text-[var(--text-muted)]" />
+              </div>
+              {bridge.pkoTimingOrHoldDriftBase !== null ? (
+                <>
+                  <div
+                    className={cn(
+                      'text-lg font-bold font-mono-num',
+                      Math.abs(bridge.pkoTimingOrHoldDriftBase) < 1
+                        ? 'text-[var(--text-secondary)]'
+                        : bridge.pkoTimingOrHoldDriftBase > 0
+                          ? 'text-[#38bdf8]'
+                          : 'text-amber-400'
+                    )}
+                  >
+                    <MoneyValue
+                      amount={bridge.pkoTimingOrHoldDriftBase}
+                      currency={baseCurrency}
+                      signed
+                    />
+                  </div>
+                  <div className="text-[10px] text-[var(--text-muted)]">
+                    PKO balance vs booked statement
+                  </div>
+                </>
+              ) : (
+                <>
+                  <div className="text-sm font-semibold text-[var(--text-muted)] pt-1">
+                    Not Linked
+                  </div>
+                  <div className="text-[10px] text-[var(--text-muted)]">
+                    Tag PKO account in Settings to isolate holds
+                  </div>
+                </>
+              )}
+            </div>
+
+            {/* 4. External & Market Growth */}
+            <div className="wp-panel p-3.5 space-y-1">
+              <div className="text-[11px] text-[var(--text-secondary)] flex items-center justify-between">
+                <span>External &amp; Market Growth</span>
+                <TrendingUp className="w-3 h-3 text-[var(--text-muted)]" />
+              </div>
+              <div
+                className={cn(
+                  'text-lg font-bold font-mono-num',
+                  bridge.externalAndMarketDeltaBase >= 0
+                    ? 'text-[#38bdf8]'
+                    : 'text-amber-400'
+                )}
+              >
+                <MoneyValue
+                  amount={bridge.externalAndMarketDeltaBase}
+                  currency={baseCurrency}
+                  signed
+                />
+              </div>
+              <div className="text-[10px] text-[var(--text-muted)]">
+                Investments &amp; non-PKO accounts
               </div>
             </div>
           </div>

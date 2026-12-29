@@ -4,7 +4,6 @@ import {
   ArrowUpRight,
   Clock,
   Edit3,
-  Gauge,
   History,
   PlusCircle,
   Sparkles,
@@ -19,12 +18,14 @@ import {
 } from '@shared/analytics';
 import { formatDisplayDate, getTodayInTimeZone } from '@shared/dates';
 import {
+  computeFxAttribution,
   computeSnapshotValuation,
   convertCurrency,
   formatMoney,
   getEffectiveFxRates,
 } from '@shared/fx';
-import { computeLiquidRunway } from '@shared/spendingIntelligence';
+import { computeDeterministicMilestoneAnalysis } from '@shared/milestones';
+import { computeLiquidRunway } from '@shared/wealthBridges';
 import type { Pillar, Snapshot } from '@shared/schemas';
 import { WealthSpendingBridgeCard } from '../components/expenses/WealthSpendingBridgeCard';
 import {
@@ -102,6 +103,19 @@ export function OverviewPage() {
     const ordered = [...milestones].sort((a, b) => a.sortOrder - b.sortOrder);
     return ordered.find((m) => !m.isAccomplished) ?? null;
   }, [milestones]);
+
+  const nextMilestoneProjection = useMemo(() => {
+    if (!nextMilestone) return null;
+    const det = computeDeterministicMilestoneAnalysis({
+      accounts,
+      snapshots: sortedSnapshots,
+      milestones: [nextMilestone],
+      baseCurrency,
+      latestRates: fx.rates,
+      todayDate: todayWarsaw,
+    });
+    return det.projections[0] ?? null;
+  }, [accounts, baseCurrency, fx.rates, nextMilestone, sortedSnapshots, todayWarsaw]);
 
   const activeAccounts = useMemo(
     () =>
@@ -269,24 +283,6 @@ export function OverviewPage() {
           </div>
 
           <div className="flex flex-wrap items-center gap-2 text-xs text-[var(--text-secondary)]">
-            {liquidRunway.hasEnoughHistory && (
-              <Link
-                to="/expenses"
-                title={
-                  privacyBlur
-                    ? 'Liquid Runway = Liquid Pillar ÷ Trailing Avg Monthly Burn'
-                    : `Liquid Runway: ${formatMoney(liquidRunway.liquidPillarBase, baseCurrency)} Liquid ÷ ${formatMoney(liquidRunway.avgMonthlyBurnBase ?? 0, baseCurrency)}/mo burn (${liquidRunway.windowDays}d PKO trailing window)`
-                }
-                className="px-2.5 py-1 rounded-lg bg-sky-500/12 text-sky-400 border border-sky-500/25 hover:border-sky-400/50 inline-flex items-center gap-1.5 font-medium tabular-nums transition-colors"
-              >
-                <Gauge className="w-3.5 h-3.5" />
-                <span>
-                  {liquidRunway.isInfiniteRunway
-                    ? '∞ mo runway'
-                    : `${(liquidRunway.runwayMonths ?? 0).toFixed(1)} mo runway`}
-                </span>
-              </Link>
-            )}
             {activeNetDebtsBase !== 0 && (
               <Link
                 to="/debts"
@@ -371,18 +367,29 @@ export function OverviewPage() {
                     </span>
                   </div>
                   {p.label === 'Liquid' && liquidRunway.hasEnoughHistory && (
-                    <div
-                      className="text-[11px] text-sky-400 font-medium tabular-nums pl-4.5"
+                    <Link
+                      to="/expenses"
+                      className="block text-[11px] text-sky-400 hover:underline font-medium tabular-nums pl-4.5"
                       title={
                         privacyBlur
-                          ? 'Liquid Pillar ÷ Trailing Avg Monthly Burn'
-                          : `${formatMoney(liquidRunway.liquidPillarBase, baseCurrency)} ÷ ${formatMoney(liquidRunway.avgMonthlyBurnBase ?? 0, baseCurrency)}/mo (${liquidRunway.windowDays}d avg)`
+                          ? 'Liquid Runway = Liquid Pillar ÷ Trailing Avg Monthly Burn (plus Essential Runway covering housing, groceries, utilities & subscriptions)'
+                          : `Total Runway: ${formatMoney(liquidRunway.liquidPillarBase, baseCurrency)} ÷ ${formatMoney(liquidRunway.avgMonthlyBurnBase, baseCurrency)}/mo (${liquidRunway.windowDays}d avg)` +
+                            (liquidRunway.essentialRunwayMonths !== null
+                              ? ` · Essential Runway: ${liquidRunway.essentialRunwayMonths.toFixed(1)} mo (${formatMoney(liquidRunway.avgMonthlyEssentialBurnBase, baseCurrency)}/mo essentials)`
+                              : '')
                       }
                     >
                       {liquidRunway.isInfiniteRunway
                         ? '∞ mo runway'
                         : `${(liquidRunway.runwayMonths ?? 0).toFixed(1)} mo runway`}
-                    </div>
+                      {!liquidRunway.isInfiniteRunway &&
+                        liquidRunway.essentialRunwayMonths !== null && (
+                          <span className="text-[var(--text-muted)] font-normal">
+                            {' '}
+                            · {liquidRunway.essentialRunwayMonths.toFixed(1)}m essential
+                          </span>
+                        )}
+                    </Link>
                   )}
                 </div>
                 <div className="text-right">
@@ -491,13 +498,20 @@ export function OverviewPage() {
                     <div className="text-sm font-semibold truncate" title={nextMilestone.title}>
                       {nextMilestone.title}
                     </div>
-                    <div className="text-xs text-[var(--text-secondary)] mt-0.5">
-                      Target:{' '}
-                      <MoneyValue
-                        amount={nextMilestone.targetAmount}
-                        currency={nextMilestone.currency}
-                        decimals={0}
-                      />
+                    <div className="text-xs text-[var(--text-secondary)] mt-0.5 flex flex-wrap items-center justify-between gap-1">
+                      <span>
+                        Target:{' '}
+                        <MoneyValue
+                          amount={nextMilestone.targetAmount}
+                          currency={nextMilestone.currency}
+                          decimals={0}
+                        />
+                      </span>
+                      {remaining > 0.01 && nextMilestoneProjection?.projectedDate && (
+                        <span className="text-[11px] text-[var(--accent-primary)] font-medium tabular-nums">
+                          ETA {formatDisplayDate(nextMilestoneProjection.projectedDate, 'monthYear')}
+                        </span>
+                      )}
                     </div>
                   </div>
 
@@ -728,20 +742,64 @@ export function OverviewPage() {
                 selectedSnapshot.fxRates,
                 fx.rates
               );
+              const snapIdx = sortedSnapshots.findIndex((s) => s.id === selectedSnapshot.id);
+              const prevSnap = snapIdx > 0 ? sortedSnapshots[snapIdx - 1] : null;
+              const snapAttribution = prevSnap
+                ? computeFxAttribution(
+                    prevSnap,
+                    selectedSnapshot,
+                    accounts,
+                    baseCurrency,
+                    fx.rates
+                  )
+                : null;
+              const perAccountById = new Map(
+                (snapAttribution?.perAccount ?? []).map((item) => [item.accountId, item])
+              );
+
               return (
                 <>
-                  <div className="wp-panel p-4 flex items-center justify-between">
-                    <div>
-                      <div className="text-[11px] text-[var(--text-muted)] uppercase">
-                        Net Worth ({baseCurrency})
+                  <div className="wp-panel p-4 space-y-3">
+                    <div className="flex items-center justify-between">
+                      <div>
+                        <div className="text-[11px] text-[var(--text-muted)] uppercase">
+                          Net Worth ({baseCurrency})
+                        </div>
+                        <div className="text-xl font-bold mt-0.5">
+                          <MoneyValue amount={snapVal.netWorth} currency={baseCurrency} />
+                        </div>
                       </div>
-                      <div className="text-xl font-bold mt-0.5">
-                        <MoneyValue amount={snapVal.netWorth} currency={baseCurrency} />
-                      </div>
+                      <Badge tone={usedFallback ? 'amber' : 'fx'}>
+                        {usedFallback ? 'Fallback FX' : 'Stored FX'}
+                      </Badge>
                     </div>
-                    <Badge tone={usedFallback ? 'amber' : 'fx'}>
-                      {usedFallback ? 'Fallback FX' : 'Stored FX'}
-                    </Badge>
+
+                    {prevSnap && snapAttribution && (
+                      <div className="pt-2.5 border-t border-[var(--border-subtle)] flex flex-wrap items-center justify-between gap-2 text-xs">
+                        <span className="text-[var(--text-muted)] tabular-nums">
+                          vs {prevSnap.date}:{' '}
+                          <strong
+                            className={cn(
+                              'font-mono-num',
+                              snapAttribution.totalNetWorthDelta >= 0
+                                ? 'text-[var(--positive)]'
+                                : 'text-[var(--negative)]'
+                            )}
+                          >
+                            <MoneyValue
+                              amount={snapAttribution.totalNetWorthDelta}
+                              currency={baseCurrency}
+                              signed
+                            />
+                          </strong>
+                        </span>
+                        <AttributionBadges
+                          realGrowth={snapAttribution.realGrowth}
+                          fxImpact={snapAttribution.fxImpact}
+                          currency={baseCurrency}
+                        />
+                      </div>
+                    )}
                   </div>
 
                   {/* Editable Note */}
@@ -783,10 +841,17 @@ export function OverviewPage() {
                     <span>USD/UAH: {rates.UAH.toFixed(2)}</span>
                   </div>
 
-                  {/* Account Breakdown */}
+                  {/* Account Breakdown with Per-Account Real & FX Deltas */}
                   <div className="space-y-1.5">
-                    <div className="text-xs font-medium text-[var(--text-secondary)]">
-                      Recorded Balances
+                    <div className="flex items-center justify-between text-xs">
+                      <span className="font-medium text-[var(--text-secondary)]">
+                        Recorded Balances
+                      </span>
+                      {prevSnap && (
+                        <span className="text-[11px] text-[var(--text-muted)] tabular-nums">
+                          Deltas vs {prevSnap.date}
+                        </span>
+                      )}
                     </div>
                     <div className="divide-y divide-[var(--border-subtle)] border border-[var(--border-subtle)] rounded-xl overflow-hidden">
                       {accounts
@@ -800,28 +865,63 @@ export function OverviewPage() {
                             rates,
                             fx.rates
                           );
+                          const accDelta = perAccountById.get(acc.id);
+                          const hasDelta =
+                            accDelta &&
+                            (Math.abs(accDelta.realGrowthBase) > 0.01 ||
+                              Math.abs(accDelta.fxImpactBase) > 0.01);
+
                           return (
                             <div
                               key={acc.id}
-                              className="px-3.5 py-2.5 flex items-center justify-between text-xs bg-[var(--bg-surface)]"
+                              className="px-3.5 py-2.5 space-y-1 text-xs bg-[var(--bg-surface)]"
                             >
-                              <div className="flex items-center gap-2">
-                                <span
-                                  className="w-2 h-2 rounded-full"
-                                  style={{ backgroundColor: acc.color }}
-                                />
-                                <span>{acc.name}</span>
-                              </div>
-                              <div className="text-right font-mono-num">
-                                <div className="font-semibold">
-                                  <MoneyValue amount={bal} currency={acc.currency} />
+                              <div className="flex items-center justify-between gap-2">
+                                <div className="flex items-center gap-2 min-w-0">
+                                  <span
+                                    className="w-2 h-2 rounded-full shrink-0"
+                                    style={{ backgroundColor: acc.color }}
+                                  />
+                                  <span className="font-medium truncate">{acc.name}</span>
                                 </div>
-                                {acc.currency !== baseCurrency && (
-                                  <div className="text-[10px] text-[var(--text-muted)]">
-                                    <MoneyValue amount={baseBal} currency={baseCurrency} />
+                                <div className="text-right font-mono-num shrink-0">
+                                  <div className="font-semibold">
+                                    <MoneyValue amount={bal} currency={acc.currency} />
                                   </div>
-                                )}
+                                  {acc.currency !== baseCurrency && (
+                                    <div className="text-[10px] text-[var(--text-muted)]">
+                                      <MoneyValue amount={baseBal} currency={baseCurrency} />
+                                    </div>
+                                  )}
+                                </div>
                               </div>
+
+                              {hasDelta && accDelta && (
+                                <div className="flex flex-wrap items-center justify-end gap-2 text-[10px] font-mono-num pt-0.5">
+                                  {Math.abs(accDelta.realGrowthBase) > 0.01 && (
+                                    <span className="px-1.5 py-0.5 rounded bg-emerald-500/12 text-[#10b981]">
+                                      Real{' '}
+                                      <MoneyValue
+                                        amount={accDelta.realGrowthBase}
+                                        currency={baseCurrency}
+                                        signed
+                                        compact
+                                      />
+                                    </span>
+                                  )}
+                                  {Math.abs(accDelta.fxImpactBase) > 0.01 && (
+                                    <span className="px-1.5 py-0.5 rounded bg-cyan-500/12 text-[#22d3ee]">
+                                      FX{' '}
+                                      <MoneyValue
+                                        amount={accDelta.fxImpactBase}
+                                        currency={baseCurrency}
+                                        signed
+                                        compact
+                                      />
+                                    </span>
+                                  )}
+                                </div>
+                              )}
                             </div>
                           );
                         })}

@@ -587,6 +587,331 @@ export function computeCurrencyExposure(
   }).sort((a, b) => b.baseAmount - a.baseAmount);
 }
 
+export interface RangeAccountAttributionItem {
+  accountId: string;
+  accountName: string;
+  currency: Currency;
+  pillar: Account['pillar'];
+  color: string;
+  isArchived: boolean;
+  startBalanceNative: number;
+  endBalanceNative: number;
+  startBalanceBase: number;
+  endBalanceBase: number;
+  realGrowthBase: number;
+  fxImpactBase: number;
+  totalDeltaBase: number;
+}
+
+export interface RangeAttributionSummary {
+  range: TimeRangeKey;
+  startDate: string | null;
+  endDate: string | null;
+  spanDays: number;
+  snapshotCount: number;
+  isExactWindow: boolean;
+  startNetWorth: number;
+  endNetWorth: number;
+  totalNetWorthDelta: number;
+  totalDeltaPct: number | null;
+  cumulativeRealGrowth: number;
+  cumulativeFxImpact: number;
+  monthlyRealVelocity: number;
+  perAccount: RangeAccountAttributionItem[];
+}
+
+/**
+ * Computes telescoped step-by-step Real Growth vs. FX Impact attribution over `range` (`30D | 90D | 6M | 1Y | ALL`).
+ * Guarantees exact telescoping identity (`cumulativeRealGrowth + cumulativeFxImpact === totalNetWorthDelta`)
+ * both globally and for every individual account.
+ */
+export function computeRangeAttributionSummary(
+  snapshots: readonly Snapshot[],
+  accounts: readonly Account[],
+  baseCurrency: Currency,
+  latestRates: FxRates,
+  range: TimeRangeKey
+): RangeAttributionSummary {
+  const sorted = sortSnapshotsAsc(snapshots);
+  if (sorted.length === 0) {
+    return {
+      range,
+      startDate: null,
+      endDate: null,
+      spanDays: 0,
+      snapshotCount: 0,
+      isExactWindow: false,
+      startNetWorth: 0,
+      endNetWorth: 0,
+      totalNetWorthDelta: 0,
+      totalDeltaPct: null,
+      cumulativeRealGrowth: 0,
+      cumulativeFxImpact: 0,
+      monthlyRealVelocity: 0,
+      perAccount: [],
+    };
+  }
+
+  const latest = sorted[sorted.length - 1];
+  if (sorted.length === 1) {
+    const val = computeSnapshotValuation(latest, accounts, baseCurrency, latestRates);
+    const nw = round2(val.netWorth);
+    return {
+      range,
+      startDate: latest.date,
+      endDate: latest.date,
+      spanDays: 0,
+      snapshotCount: 1,
+      isExactWindow: range === 'ALL',
+      startNetWorth: nw,
+      endNetWorth: nw,
+      totalNetWorthDelta: 0,
+      totalDeltaPct: null,
+      cumulativeRealGrowth: 0,
+      cumulativeFxImpact: 0,
+      monthlyRealVelocity: 0,
+      perAccount: accounts
+        .map((acc) => {
+          const bal = Number(latest.balances[acc.id] ?? 0);
+          const base = round2(val.byAccountBase[acc.id] ?? 0);
+          return {
+            accountId: acc.id,
+            accountName: acc.name,
+            currency: acc.currency,
+            pillar: acc.pillar,
+            color: acc.color,
+            isArchived: acc.isArchived,
+            startBalanceNative: bal,
+            endBalanceNative: bal,
+            startBalanceBase: base,
+            endBalanceBase: base,
+            realGrowthBase: 0,
+            fxImpactBase: 0,
+            totalDeltaBase: 0,
+          };
+        })
+        .filter((a) => Math.abs(a.endBalanceBase) > 0.005),
+    };
+  }
+
+  let anchorIdx = 0;
+  let isExactWindow = true;
+  if (range !== 'ALL') {
+    const cutoffDate = addDaysToDateString(latest.date, -RANGE_DAYS[range]);
+    let foundIdx = -1;
+    for (let i = sorted.length - 2; i >= 0; i--) {
+      if (sorted[i].date <= cutoffDate) {
+        foundIdx = i;
+        break;
+      }
+    }
+    if (foundIdx >= 0) {
+      anchorIdx = foundIdx;
+      isExactWindow = true;
+    } else {
+      anchorIdx = 0;
+      isExactWindow = false;
+    }
+  }
+
+  const windowSnaps = sorted.slice(anchorIdx);
+  const startSnap = windowSnaps[0];
+  const endSnap = windowSnaps[windowSnaps.length - 1];
+  const startVal = computeSnapshotValuation(startSnap, accounts, baseCurrency, latestRates);
+  const endVal = computeSnapshotValuation(endSnap, accounts, baseCurrency, latestRates);
+
+  const realByAccount = new Map<string, number>();
+  let unroundedRealTotal = 0;
+
+  for (let i = 1; i < windowSnaps.length; i++) {
+    const step = computeFxAttribution(
+      windowSnaps[i - 1],
+      windowSnaps[i],
+      accounts,
+      baseCurrency,
+      latestRates
+    );
+    unroundedRealTotal += step.realGrowth;
+    for (const item of step.perAccount) {
+      realByAccount.set(
+        item.accountId,
+        (realByAccount.get(item.accountId) ?? 0) + item.realGrowthBase
+      );
+    }
+  }
+
+  const startNetWorth = round2(startVal.netWorth);
+  const endNetWorth = round2(endVal.netWorth);
+  const totalNetWorthDelta = round2(endNetWorth - startNetWorth);
+  const cumulativeRealGrowth = round2(unroundedRealTotal);
+  const cumulativeFxImpact = round2(totalNetWorthDelta - cumulativeRealGrowth);
+  const totalDeltaPct =
+    Math.abs(startNetWorth) > 0.005
+      ? round2((totalNetWorthDelta / Math.abs(startNetWorth)) * 100)
+      : null;
+
+  const spanDays = Math.max(0, diffCalendarDays(startSnap.date, endSnap.date));
+  const monthlyRealVelocity =
+    spanDays > 0 ? round2((cumulativeRealGrowth / spanDays) * 30.4375) : 0;
+
+  const perAccount: RangeAccountAttributionItem[] = accounts
+    .map((acc) => {
+      const startBalanceNative = Number(startSnap.balances[acc.id] ?? 0);
+      const endBalanceNative = Number(endSnap.balances[acc.id] ?? 0);
+      const startBalanceBase = round2(startVal.byAccountBase[acc.id] ?? 0);
+      const endBalanceBase = round2(endVal.byAccountBase[acc.id] ?? 0);
+      const totalDeltaBase = round2(endBalanceBase - startBalanceBase);
+      const realGrowthBase = round2(realByAccount.get(acc.id) ?? 0);
+      const fxImpactBase = round2(totalDeltaBase - realGrowthBase);
+
+      return {
+        accountId: acc.id,
+        accountName: acc.name,
+        currency: acc.currency,
+        pillar: acc.pillar,
+        color: acc.color,
+        isArchived: acc.isArchived,
+        startBalanceNative: round2(startBalanceNative),
+        endBalanceNative: round2(endBalanceNative),
+        startBalanceBase,
+        endBalanceBase,
+        realGrowthBase,
+        fxImpactBase,
+        totalDeltaBase,
+      };
+    })
+    .filter(
+      (item) =>
+        Math.abs(item.totalDeltaBase) > 0.005 ||
+        Math.abs(item.realGrowthBase) > 0.005 ||
+        Math.abs(item.fxImpactBase) > 0.005 ||
+        Math.abs(item.endBalanceBase) > 0.005
+    )
+    .sort(
+      (a, b) =>
+        Math.abs(b.totalDeltaBase) - Math.abs(a.totalDeltaBase) ||
+        b.endBalanceBase - a.endBalanceBase
+    );
+
+  return {
+    range,
+    startDate: startSnap.date,
+    endDate: endSnap.date,
+    spanDays,
+    snapshotCount: windowSnaps.length,
+    isExactWindow,
+    startNetWorth,
+    endNetWorth,
+    totalNetWorthDelta,
+    totalDeltaPct,
+    cumulativeRealGrowth,
+    cumulativeFxImpact,
+    monthlyRealVelocity,
+    perAccount,
+  };
+}
+
+export interface AllocationDriftPoint {
+  date: string;
+  epochMs: number;
+  netWorth: number;
+  liquid: number;
+  investment: number;
+  blocked: number;
+  liquidPct: number;
+  investmentPct: number;
+  blockedPct: number;
+  PLN: number;
+  USD: number;
+  EUR: number;
+  UAH: number;
+  PLNPct: number;
+  USDPct: number;
+  EURPct: number;
+  UAHPct: number;
+}
+
+/**
+ * Builds time-scaled stacked allocation drift points (by Pillar and by Currency, both Absolute and 100% Share)
+ * over the selected `range`.
+ */
+export function buildAllocationDriftSeries(
+  snapshots: readonly Snapshot[],
+  accounts: readonly Account[],
+  baseCurrency: Currency,
+  latestRates: FxRates,
+  range: TimeRangeKey
+): AllocationDriftPoint[] {
+  const sorted = sortSnapshotsAsc(snapshots);
+  if (sorted.length === 0) return [];
+
+  const latestDate = sorted[sorted.length - 1].date;
+  const filtered =
+    range === 'ALL'
+      ? sorted
+      : sorted.filter((s) => s.date >= addDaysToDateString(latestDate, -RANGE_DAYS[range]));
+  const source = filtered.length > 0 ? filtered : [sorted[sorted.length - 1]];
+
+  return source.map((snap) => {
+    const val = computeSnapshotValuation(snap, accounts, baseCurrency, latestRates);
+    const liquid = round2(Math.max(0, val.pillars.liquid));
+    const investment = round2(Math.max(0, val.pillars.investment));
+    const blocked = round2(Math.max(0, val.pillars.blocked));
+    const pillarSum = liquid + investment + blocked;
+
+    const liqPct = pillarSum > 0 ? round2((liquid / pillarSum) * 100) : 0;
+    const invPct = pillarSum > 0 ? round2((investment / pillarSum) * 100) : 0;
+    const blkPct = pillarSum > 0 ? round2(Math.max(0, 100 - liqPct - invPct)) : 0;
+
+    const pln = round2(Math.max(0, val.byCurrencyBase.PLN));
+    const usd = round2(Math.max(0, val.byCurrencyBase.USD));
+    const eur = round2(Math.max(0, val.byCurrencyBase.EUR));
+    const uah = round2(Math.max(0, val.byCurrencyBase.UAH));
+    const curSum = pln + usd + eur + uah;
+
+    const plnPct = curSum > 0 ? round2((pln / curSum) * 100) : 0;
+    const usdPct = curSum > 0 ? round2((usd / curSum) * 100) : 0;
+    const eurPct = curSum > 0 ? round2((eur / curSum) * 100) : 0;
+    const uahPct = curSum > 0 ? round2(Math.max(0, 100 - plnPct - usdPct - eurPct)) : 0;
+
+    return {
+      date: snap.date,
+      epochMs: dateToUtcNoonMs(snap.date),
+      netWorth: round2(val.netWorth),
+      liquid,
+      investment,
+      blocked,
+      liquidPct: liqPct,
+      investmentPct: invPct,
+      blockedPct: blkPct,
+      PLN: pln,
+      USD: usd,
+      EUR: eur,
+      UAH: uah,
+      PLNPct: plnPct,
+      USDPct: usdPct,
+      EURPct: eurPct,
+      UAHPct: uahPct,
+    };
+  });
+}
+
+export function filterMonthlyVelocityForRange(
+  series: readonly MonthlyVelocityPoint[],
+  snapshots: readonly Snapshot[],
+  range: TimeRangeKey
+): MonthlyVelocityPoint[] {
+  if (range === 'ALL' || series.length === 0) {
+    return [...series];
+  }
+  const sorted = sortSnapshotsAsc(snapshots);
+  if (sorted.length === 0) return [...series];
+  const latestDate = sorted[sorted.length - 1].date;
+  const cutoffMonth = addDaysToDateString(latestDate, -RANGE_DAYS[range]).slice(0, 7);
+  const filtered = series.filter((pt) => pt.month >= cutoffMonth);
+  return filtered.length > 0 ? filtered : [series[series.length - 1]];
+}
+
 export interface TypoGuardCulprit {
   accountId: string;
   accountName: string;

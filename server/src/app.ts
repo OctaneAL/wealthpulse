@@ -47,6 +47,7 @@ import {
   listPkoTransactions,
 } from './pko/syncService';
 import {
+  backfillMissingSnapshotFxRates,
   ensureUserSettings,
   getSnapshotById,
   getWarsawToday,
@@ -421,6 +422,15 @@ export function createApp({
     res.status(existingSnap ? 200 : 201).json(saved);
   };
 
+  app.post(
+    '/api/snapshots/backfill-fx',
+    asyncHandler(async (_req, res) => {
+      const summary = await backfillMissingSnapshotFxRates(db, fx);
+      const updatedSnapshots = await listSnapshotsWithBalances(db);
+      res.json({ summary, snapshots: updatedSnapshots });
+    })
+  );
+
   app.post('/api/snapshots', asyncHandler(upsertSnapshotHandler));
   app.put('/api/snapshots/:date', asyncHandler(upsertSnapshotHandler));
 
@@ -734,12 +744,20 @@ export function createApp({
     })
   );
 
-  // Read-only Idempotent Firestore Importer
+  // Read-only Idempotent Firestore Importer (+ automatic historical FX backfill)
   app.post(
     '/api/import/firestore',
     asyncHandler(async (_req, res) => {
       const summary = await runFirestoreImport(db);
-      res.json(summary);
+      const backfill = await backfillMissingSnapshotFxRates(db, fx).catch(() => ({
+        evaluatedCount: 0,
+        updatedCount: 0,
+        skippedCount: 0,
+      }));
+      res.json({
+        ...summary,
+        fxBackfilledCount: backfill.updatedCount,
+      });
     })
   );
 

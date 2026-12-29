@@ -95,6 +95,7 @@ interface WealthContextValue {
   deleteMilestone: (id: string) => Promise<void>;
 
   importFirestore: () => Promise<FirestoreImportSummary>;
+  backfillSnapshotFx: () => Promise<import('@shared/schemas').SnapshotFxBackfillSummary>;
 }
 
 const WealthContext = createContext<WealthContextValue | null>(null);
@@ -514,11 +515,28 @@ export function WealthProvider({ children }: { children: React.ReactNode }) {
   const importFirestore = useCallback(async () => {
     const summary = await api.importFirestore();
     await refreshData();
+    const fxNote =
+      (summary.fxBackfilledCount ?? 0) > 0
+        ? ` · ${summary.fxBackfilledCount} historical FX snapshots backfilled`
+        : '';
     pushToast(
-      `Imported ${summary.accountsImported} accounts & ${summary.snapshotsImported} snapshots`
+      `Imported ${summary.accountsImported} accounts & ${summary.snapshotsImported} snapshots${fxNote}`
     );
     return summary;
   }, [pushToast, refreshData]);
+
+  const backfillSnapshotFx = useCallback(async () => {
+    const res = await api.backfillSnapshotFx();
+    setSnapshots(res.snapshots);
+    if (res.summary.evaluatedCount === 0) {
+      pushToast('All snapshots already have historical FX rates', 'info');
+    } else {
+      pushToast(
+        `Backfilled historical FX rates for ${res.summary.updatedCount} of ${res.summary.evaluatedCount} snapshot(s)`
+      );
+    }
+    return res.summary;
+  }, [pushToast]);
 
   const value = useMemo<WealthContextValue>(
     () => ({
@@ -572,6 +590,7 @@ export function WealthProvider({ children }: { children: React.ReactNode }) {
       reorderMilestones,
       deleteMilestone,
       importFirestore,
+      backfillSnapshotFx,
     }),
     [
       authStatus,
@@ -621,6 +640,7 @@ export function WealthProvider({ children }: { children: React.ReactNode }) {
       reorderMilestones,
       deleteMilestone,
       importFirestore,
+      backfillSnapshotFx,
     ]
   );
 

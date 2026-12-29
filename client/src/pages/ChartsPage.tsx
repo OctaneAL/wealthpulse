@@ -1,16 +1,13 @@
 import React, { useEffect, useMemo, useState } from 'react';
-import { Link, useSearchParams } from 'react-router-dom';
+import { useSearchParams } from 'react-router-dom';
 import {
   Area,
   AreaChart,
   Bar,
   BarChart,
   CartesianGrid,
-  Cell,
   ComposedChart,
   Line,
-  Pie,
-  PieChart,
   ReferenceDot,
   ReferenceLine,
   ResponsiveContainer,
@@ -20,32 +17,46 @@ import {
 } from 'recharts';
 import {
   Calendar,
-  Gauge,
+  Globe2,
+  Layers,
   MessageSquareText,
   Sparkles,
   TrendingUp,
   X,
 } from 'lucide-react';
 import {
+  buildAllocationDriftSeries,
   buildMonthlyVelocitySeries,
   buildTimelineSeries,
   computeCurrencyExposure,
+  computeRangeAttributionSummary,
+  filterMonthlyVelocityForRange,
   sortSnapshotsAsc,
+  type AllocationDriftPoint,
+  type RangeAccountAttributionItem,
   type TimelineChartPoint,
   type TimeRangeKey,
 } from '@shared/analytics';
 import { formatDisplayDate, getTodayInTimeZone, utcNoonMsToDate } from '@shared/dates';
-import {
-  computeSnapshotValuation,
-  convertCurrency,
-  formatMoney,
-} from '@shared/fx';
-import { computeLiquidRunway } from '@shared/spendingIntelligence';
-import { Badge, Card, MoneyValue, Switch } from '../components/ui/primitives';
+import { convertCurrency, formatMoney } from '@shared/fx';
+import { Badge, Card, MoneyValue, PillarBadge, Switch } from '../components/ui/primitives';
 import { useWealth } from '../context/WealthContext';
 import { cn } from '../lib/utils';
 
 const RANGES: TimeRangeKey[] = ['30D', '90D', '6M', '1Y', 'ALL'];
+
+const PILLAR_SERIES = [
+  { key: 'liquid', pctKey: 'liquidPct', label: 'Liquid', color: '#38bdf8' },
+  { key: 'investment', pctKey: 'investmentPct', label: 'Investments', color: '#fbbf24' },
+  { key: 'blocked', pctKey: 'blockedPct', label: 'Blocked', color: '#94a3b8' },
+] as const;
+
+const CURRENCY_SERIES = [
+  { key: 'PLN', pctKey: 'PLNPct', label: 'PLN', color: '#10b981' },
+  { key: 'USD', pctKey: 'USDPct', label: 'USD', color: '#38bdf8' },
+  { key: 'EUR', pctKey: 'EURPct', label: 'EUR', color: '#fbbf24' },
+  { key: 'UAH', pctKey: 'UAHPct', label: 'UAH', color: '#14b8a6' },
+] as const;
 
 const CURRENCY_COLORS: Record<string, string> = {
   PLN: '#10b981',
@@ -54,13 +65,14 @@ const CURRENCY_COLORS: Record<string, string> = {
   UAH: '#14b8a6',
 };
 
+type DriftDimension = 'pillar' | 'currency';
+type DriftScaleMode = 'absolute' | 'share';
+
 export function ChartsPage() {
   const {
     accounts,
     snapshots,
     milestones,
-    pkoStatus,
-    pkoTransactions,
     baseCurrency,
     fx,
     privacyBlur,
@@ -69,14 +81,18 @@ export function ChartsPage() {
 
   const [range, setRange] = useState<TimeRangeKey>('ALL');
   const [zeroBaseline, setZeroBaseline] = useState(false);
-  const [showForecast, setShowForecast] = useState(false); // OFF by default per spec
+  const [showConstantFx, setShowConstantFx] = useState(true);
+  const [showForecast, setShowForecast] = useState(false);
   const [showMilestoneLine, setShowMilestoneLine] = useState(true);
+  // Default Net Worth Trajectory to Net Worth only so min(liquid) never crushes Y-axis zoom
   const [visibleSeries, setVisibleSeries] = useState({
     netWorth: true,
-    liquid: true,
-    investment: true,
+    liquid: false,
+    investment: false,
     blocked: false,
   });
+  const [driftDimension, setDriftDimension] = useState<DriftDimension>('pillar');
+  const [driftScale, setDriftScale] = useState<DriftScaleMode>('share');
   const [highlightedEventDate, setHighlightedEventDate] = useState<string | null>(null);
 
   // Support global Cmd/Ctrl+K jump to a specific snapshot (?highlight=YYYY-MM-DD)
@@ -94,6 +110,19 @@ export function ChartsPage() {
   const sortedSnapshots = useMemo(() => sortSnapshotsAsc(snapshots), [snapshots]);
   const latestSnapshot = sortedSnapshots[sortedSnapshots.length - 1] ?? null;
 
+  // Global range-scoped attribution summary + per-account decomposition
+  const rangeAttribution = useMemo(
+    () =>
+      computeRangeAttributionSummary(
+        sortedSnapshots,
+        accounts,
+        baseCurrency,
+        fx.rates,
+        range
+      ),
+    [accounts, baseCurrency, fx.rates, range, sortedSnapshots]
+  );
+
   const timelineData = useMemo(
     () =>
       buildTimelineSeries(
@@ -105,6 +134,18 @@ export function ChartsPage() {
         showForecast
       ),
     [accounts, baseCurrency, fx.rates, range, showForecast, sortedSnapshots]
+  );
+
+  const allocationDriftData = useMemo(
+    () =>
+      buildAllocationDriftSeries(
+        sortedSnapshots,
+        accounts,
+        baseCurrency,
+        fx.rates,
+        range
+      ),
+    [accounts, baseCurrency, fx.rates, range, sortedSnapshots]
   );
 
   // Extract event timeline chips from historical points with notes
@@ -152,6 +193,13 @@ export function ChartsPage() {
     const values: number[] = [];
     for (const pt of timelineData) {
       if (visibleSeries.netWorth && typeof pt.netWorth === 'number') values.push(pt.netWorth);
+      if (
+        visibleSeries.netWorth &&
+        showConstantFx &&
+        typeof pt.constantFxNetWorth === 'number'
+      ) {
+        values.push(pt.constantFxNetWorth);
+      }
       if (visibleSeries.liquid && typeof pt.liquid === 'number') values.push(pt.liquid);
       if (visibleSeries.investment && typeof pt.investment === 'number') {
         values.push(pt.investment);
@@ -187,6 +235,7 @@ export function ChartsPage() {
     return [low, high];
   }, [
     nextMilestoneTargetBase,
+    showConstantFx,
     showForecast,
     showMilestoneLine,
     timelineData,
@@ -194,7 +243,7 @@ export function ChartsPage() {
     zeroBaseline,
   ]);
 
-  const monthlyVelocity = useMemo(
+  const allMonthlyVelocity = useMemo(
     () =>
       buildMonthlyVelocitySeries(
         sortedSnapshots,
@@ -206,74 +255,29 @@ export function ChartsPage() {
     [accounts, baseCurrency, fx.rates, sortedSnapshots, todayWarsaw]
   );
 
-  const latestValuation = useMemo(
-    () =>
-      latestSnapshot
-        ? computeSnapshotValuation(latestSnapshot, accounts, baseCurrency, fx.rates)
-        : null,
-    [accounts, baseCurrency, fx.rates, latestSnapshot]
+  const monthlyVelocity = useMemo(
+    () => filterMonthlyVelocityForRange(allMonthlyVelocity, sortedSnapshots, range),
+    [allMonthlyVelocity, range, sortedSnapshots]
   );
-
-  const liquidRunway = useMemo(
-    () =>
-      computeLiquidRunway({
-        liquidPillarBase: latestValuation?.pillars.liquid ?? 0,
-        baseCurrency,
-        latestRates: fx.rates,
-        pkoTransactions,
-        todayStr: todayWarsaw,
-        lastSyncAt: pkoStatus?.lastSyncAt,
-      }),
-    [
-      baseCurrency,
-      fx.rates,
-      latestValuation?.pillars.liquid,
-      pkoStatus?.lastSyncAt,
-      pkoTransactions,
-      todayWarsaw,
-    ]
-  );
-
-  const pillarDonutData = useMemo(() => {
-    if (!latestValuation) return [];
-    return [
-      {
-        name: 'Liquid',
-        value: Math.max(0, Number(latestValuation.pillars.liquid.toFixed(2))),
-        color: '#38bdf8',
-      },
-      {
-        name: 'Investments',
-        value: Math.max(0, Number(latestValuation.pillars.investment.toFixed(2))),
-        color: '#fbbf24',
-      },
-      {
-        name: 'Blocked',
-        value: Math.max(0, Number(latestValuation.pillars.blocked.toFixed(2))),
-        color: '#94a3b8',
-      },
-    ].filter((d) => d.value > 0);
-  }, [latestValuation]);
 
   const currencyExposure = useMemo(
     () => computeCurrencyExposure(latestSnapshot, accounts, baseCurrency, fx.rates),
     [accounts, baseCurrency, fx.rates, latestSnapshot]
   );
 
-  const rankedAccounts = useMemo(() => {
-    if (!latestSnapshot || !latestValuation) return [];
-    return accounts
-      .filter((a) => !a.isArchived)
-      .map((a) => ({
-        id: a.id,
-        name: a.name,
-        currency: a.currency,
-        color: a.color,
-        baseBalance: Number((latestValuation.byAccountBase[a.id] ?? 0).toFixed(2)),
-      }))
-      .filter((a) => a.baseBalance > 0)
-      .sort((a, b) => b.baseBalance - a.baseBalance);
-  }, [accounts, latestSnapshot, latestValuation]);
+  // Per-account waterfall rows with meaningful movement over the selected range
+  const waterfallAccounts = useMemo(
+    () =>
+      rangeAttribution.perAccount
+        .filter(
+          (a) =>
+            Math.abs(a.totalDeltaBase) > 0.01 ||
+            Math.abs(a.realGrowthBase) > 0.01 ||
+            Math.abs(a.fxImpactBase) > 0.01
+        )
+        .slice(0, 10),
+    [rangeAttribution.perAccount]
+  );
 
   const toggleSeries = (key: keyof typeof visibleSeries) => {
     setVisibleSeries((prev) => {
@@ -288,13 +292,15 @@ export function ChartsPage() {
   const maskAxis = (val: number) =>
     privacyBlur ? '•••' : formatMoney(val, baseCurrency, { compact: true, decimals: 0 });
 
+  const maskPctAxis = (val: number) => (privacyBlur ? '••%' : `${Math.round(val)}%`);
+
   if (sortedSnapshots.length === 0) {
     return (
       <div className="space-y-6">
         <div>
           <h1 className="text-xl font-semibold tracking-tight">Wealth Analytics</h1>
           <p className="text-xs text-[var(--text-secondary)] mt-0.5">
-            Proportional UTC-noon timelines, FX vs Real Savings velocity, and currency exposure
+            Proportional UTC-noon timelines, FX vs Real Savings attribution, and allocation drift
           </p>
         </div>
         <Card className="p-10 text-center text-xs text-[var(--text-muted)]">
@@ -304,17 +310,20 @@ export function ChartsPage() {
     );
   }
 
+  const latestDriftPoint =
+    allocationDriftData[allocationDriftData.length - 1] ?? null;
+
   return (
     <div className="space-y-6">
       <div className="flex flex-wrap items-center justify-between gap-3">
         <div>
           <h1 className="text-xl font-semibold tracking-tight">Wealth Analytics</h1>
           <p className="text-xs text-[var(--text-secondary)] mt-0.5">
-            True time-scaled timeline · Real savings vs FX attribution · Portfolio exposure
+            Global range attribution · Constant-FX trajectory · Allocation drift &amp; per-account drivers
           </p>
         </div>
 
-        {/* Time Range Selector */}
+        {/* Global Time Range Selector (controls entire page) */}
         <div className="flex items-center gap-1 p-0.5 rounded-lg bg-[var(--bg-surface)] border border-[var(--border-subtle)]">
           {RANGES.map((r) => (
             <button
@@ -334,80 +343,119 @@ export function ChartsPage() {
         </div>
       </div>
 
-      {/* Cross-Wealth Liquid Runway KPI Strip (Read-Only PKO Burn Bridge) */}
-      {pkoTransactions.length > 0 && (
-        <Card
-          className="p-4 flex flex-wrap items-center justify-between gap-4"
-          title={
-            liquidRunway.hasEnoughHistory && !privacyBlur
-              ? `Liquid Pillar (${formatMoney(liquidRunway.liquidPillarBase, baseCurrency)}) ÷ Trailing ${liquidRunway.windowDays}d Avg Monthly Burn (${formatMoney(liquidRunway.avgMonthlyBurnBase ?? 0, baseCurrency)}/mo)`
-              : 'Liquid Runway = Liquid Pillar Total ÷ Trailing Avg Monthly Real Net Spending'
-          }
-        >
-          <div className="flex items-center gap-3">
-            <div className="w-9 h-9 rounded-xl bg-sky-500/12 border border-sky-500/25 flex items-center justify-center shrink-0">
-              <Gauge className="w-4.5 h-4.5 text-sky-400" />
-            </div>
-            <div>
-              <div className="flex flex-wrap items-center gap-2">
-                <span className="text-xs font-semibold text-[var(--text-primary)]">
-                  Liquid Runway
-                </span>
-                {liquidRunway.hasEnoughHistory ? (
-                  <Badge tone="sky">
-                    {liquidRunway.isInfiniteRunway
-                      ? '∞ mo runway'
-                      : `${(liquidRunway.runwayMonths ?? 0).toFixed(1)} mo runway`}
-                  </Badge>
-                ) : (
-                  <Badge tone="neutral">
-                    Need 30d+ PKO history ({liquidRunway.historySpanDays}d synced)
-                  </Badge>
-                )}
-              </div>
-              <p className="text-[11px] text-[var(--text-muted)] mt-0.5">
-                Liquid Pillar ÷ Trailing {liquidRunway.hasEnoughHistory ? `${liquidRunway.windowDays}d` : '180d'} Avg Monthly Real Net Spending
-              </p>
-            </div>
-          </div>
-
-          {liquidRunway.hasEnoughHistory && (
-            <div className="flex flex-wrap items-center gap-5 text-xs tabular-nums">
-              <div>
-                <div className="text-[10px] uppercase tracking-wider text-[var(--text-muted)]">
-                  Liquid Pillar
-                </div>
-                <div className="font-semibold text-[var(--text-primary)]">
-                  <MoneyValue
-                    amount={liquidRunway.liquidPillarBase}
-                    currency={baseCurrency}
-                  />
-                </div>
-              </div>
-              <div>
-                <div className="text-[10px] uppercase tracking-wider text-[var(--text-muted)]">
-                  Avg Monthly Burn
-                </div>
-                <div className="font-semibold text-[#f97316]">
-                  <MoneyValue
-                    amount={liquidRunway.avgMonthlyBurnBase ?? 0}
-                    currency={baseCurrency}
-                  />
-                  <span className="text-[var(--text-muted)] font-normal">/mo</span>
-                </div>
-              </div>
-              <Link
-                to="/expenses"
-                className="text-xs font-medium text-[var(--accent-primary)] hover:underline"
+      {/* Range Attribution KPI Strip */}
+      <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-3.5">
+        <Card className="p-4 space-y-1.5">
+          <div className="flex items-center justify-between gap-2 text-xs text-[var(--text-secondary)]">
+            <span>Net Worth Delta ({range})</span>
+            {rangeAttribution.totalDeltaPct !== null && !privacyBlur && (
+              <Badge
+                tone={
+                  rangeAttribution.totalNetWorthDelta >= 0 ? 'positive' : 'negative'
+                }
               >
-                Inspect burn →
-              </Link>
-            </div>
-          )}
+                {rangeAttribution.totalNetWorthDelta > 0 ? '+' : ''}
+                {rangeAttribution.totalDeltaPct.toFixed(1)}%
+              </Badge>
+            )}
+          </div>
+          <div
+            className={cn(
+              'text-lg font-bold font-mono-num tracking-tight',
+              rangeAttribution.totalNetWorthDelta > 0
+                ? 'text-[var(--positive)]'
+                : rangeAttribution.totalNetWorthDelta < 0
+                  ? 'text-[var(--negative)]'
+                  : 'text-[var(--text-primary)]'
+            )}
+          >
+            <MoneyValue
+              amount={rangeAttribution.totalNetWorthDelta}
+              currency={baseCurrency}
+              signed
+            />
+          </div>
+          <div className="text-[11px] text-[var(--text-muted)] tabular-nums">
+            {rangeAttribution.startDate && rangeAttribution.endDate
+              ? `${formatDisplayDate(rangeAttribution.startDate, 'short')} → ${formatDisplayDate(rangeAttribution.endDate, 'short')} (${rangeAttribution.spanDays}d)`
+              : 'Single snapshot logged'}
+          </div>
         </Card>
-      )}
 
-      {/* 1. Net Worth Trend (AreaChart with UTC Noon time axis) */}
+        <Card className="p-4 space-y-1.5">
+          <div className="flex items-center justify-between gap-2 text-xs text-[var(--text-secondary)]">
+            <span>Cumulative Real Growth</span>
+            <Badge tone="positive">FX-Stripped</Badge>
+          </div>
+          <div
+            className={cn(
+              'text-lg font-bold font-mono-num tracking-tight',
+              rangeAttribution.cumulativeRealGrowth > 0
+                ? 'text-[#10b981]'
+                : rangeAttribution.cumulativeRealGrowth < 0
+                  ? 'text-[var(--negative)]'
+                  : 'text-[var(--text-primary)]'
+            )}
+          >
+            <MoneyValue
+              amount={rangeAttribution.cumulativeRealGrowth}
+              currency={baseCurrency}
+              signed
+            />
+          </div>
+          <div className="text-[11px] text-[var(--text-muted)]">
+            Pure native deposits, cashflow &amp; market gains
+          </div>
+        </Card>
+
+        <Card className="p-4 space-y-1.5">
+          <div className="flex items-center justify-between gap-2 text-xs text-[var(--text-secondary)]">
+            <span>Cumulative FX Impact</span>
+            <Badge tone="fx">Currency</Badge>
+          </div>
+          <div className="text-lg font-bold font-mono-num tracking-tight text-[#22d3ee]">
+            <MoneyValue
+              amount={rangeAttribution.cumulativeFxImpact}
+              currency={baseCurrency}
+              signed
+            />
+          </div>
+          <div className="text-[11px] text-[var(--text-muted)]">
+            Exchange-rate tailwind / headwind in {baseCurrency}
+          </div>
+        </Card>
+
+        <Card className="p-4 space-y-1.5">
+          <div className="flex items-center justify-between gap-2 text-xs text-[var(--text-secondary)]">
+            <span>Monthly Real Velocity</span>
+            <span className="text-[11px] text-[var(--text-muted)] font-mono-num">
+              / 30.4d
+            </span>
+          </div>
+          <div
+            className={cn(
+              'text-lg font-bold font-mono-num tracking-tight',
+              rangeAttribution.monthlyRealVelocity > 0
+                ? 'text-[var(--text-primary)]'
+                : rangeAttribution.monthlyRealVelocity < 0
+                  ? 'text-[var(--negative)]'
+                  : 'text-[var(--text-secondary)]'
+            )}
+          >
+            <MoneyValue
+              amount={rangeAttribution.monthlyRealVelocity}
+              currency={baseCurrency}
+              signed
+            />
+            <span className="text-xs font-normal text-[var(--text-muted)]">/mo</span>
+          </div>
+          <div className="text-[11px] text-[var(--text-muted)]">
+            Time-weighted real wealth pace over {range}
+          </div>
+        </Card>
+      </div>
+
+      {/* 1. Net Worth Trajectory (with Constant-FX Net Worth comparison line) */}
       <Card className="p-5 space-y-4">
         <div className="flex flex-wrap items-center justify-between gap-3">
           <div className="flex flex-wrap items-center gap-2">
@@ -439,6 +487,12 @@ export function ChartsPage() {
           </div>
 
           <div className="flex flex-wrap items-center gap-4">
+            <Switch
+              id="toggle-constant-fx"
+              checked={showConstantFx}
+              onCheckedChange={setShowConstantFx}
+              label="Constant-FX Line"
+            />
             <Switch
               id="toggle-zero-baseline"
               checked={zeroBaseline}
@@ -492,7 +546,10 @@ export function ChartsPage() {
                 scale="time"
                 domain={['dataMin', 'dataMax']}
                 tickFormatter={(ms: number) =>
-                  formatDisplayDate(utcNoonMsToDate(ms), range === '30D' || range === '90D' ? 'short' : 'axis')
+                  formatDisplayDate(
+                    utcNoonMsToDate(ms),
+                    range === '30D' || range === '90D' ? 'short' : 'axis'
+                  )
                 }
                 stroke="var(--chart-axis)"
                 fontSize={11}
@@ -515,8 +572,15 @@ export function ChartsPage() {
                 content={({ active, payload }) => {
                   if (!active || !payload || payload.length === 0) return null;
                   const pt = payload[0].payload as TimelineChartPoint;
+                  const fxGap =
+                    !pt.isForecast &&
+                    typeof pt.netWorth === 'number' &&
+                    typeof pt.constantFxNetWorth === 'number'
+                      ? Number((pt.netWorth - pt.constantFxNetWorth).toFixed(2))
+                      : null;
+
                   return (
-                    <div className="wp-card p-3 text-xs space-y-1.5 shadow-xl min-w-[195px]">
+                    <div className="wp-card p-3 text-xs space-y-1.5 shadow-xl min-w-[215px]">
                       <div className="flex items-center justify-between gap-3 pb-1 border-b border-[var(--border-subtle)]">
                         <span className="font-semibold">{formatDisplayDate(pt.date)}</span>
                         {pt.isForecast && <Badge tone="fx">Forecast</Badge>}
@@ -526,6 +590,30 @@ export function ChartsPage() {
                           <span className="text-[var(--text-secondary)]">Net Worth</span>
                           <span className="font-mono-num font-semibold text-[#10b981]">
                             <MoneyValue amount={pt.netWorth} currency={baseCurrency} />
+                          </span>
+                        </div>
+                      )}
+                      {!pt.isForecast &&
+                        visibleSeries.netWorth &&
+                        showConstantFx &&
+                        pt.constantFxNetWorth !== undefined && (
+                          <div className="flex items-center justify-between gap-4">
+                            <span className="text-[var(--text-secondary)]">
+                              Constant-FX NW
+                            </span>
+                            <span className="font-mono-num text-[#a78bfa]">
+                              <MoneyValue
+                                amount={pt.constantFxNetWorth}
+                                currency={baseCurrency}
+                              />
+                            </span>
+                          </div>
+                        )}
+                      {showConstantFx && fxGap !== null && Math.abs(fxGap) > 0.5 && (
+                        <div className="flex items-center justify-between gap-4 text-[11px]">
+                          <span className="text-[var(--text-muted)]">Historical vs Today FX</span>
+                          <span className="font-mono-num text-[#22d3ee]">
+                            <MoneyValue amount={fxGap} currency={baseCurrency} signed />
                           </span>
                         </div>
                       )}
@@ -629,6 +717,20 @@ export function ChartsPage() {
                 />
               )}
 
+              {visibleSeries.netWorth && showConstantFx && (
+                <Area
+                  type="monotone"
+                  dataKey="constantFxNetWorth"
+                  stroke="#a78bfa"
+                  strokeWidth={1.75}
+                  strokeDasharray="4 3"
+                  fill="none"
+                  dot={false}
+                  connectNulls={false}
+                  isAnimationActive={false}
+                />
+              )}
+
               {visibleSeries.netWorth && (
                 <Area
                   type="monotone"
@@ -671,7 +773,7 @@ export function ChartsPage() {
           </ResponsiveContainer>
         </div>
 
-        {/* Event Timeline Strip Below Chart (unclipped note chips + Cmd+K highlighted snapshot!) */}
+        {/* Event Timeline Strip Below Chart */}
         {(timelineEvents.length > 0 || highlightedPoint) && (
           <div className="pt-3 border-t border-[var(--border-subtle)] space-y-2.5">
             {timelineEvents.length > 0 && (
@@ -745,16 +847,238 @@ export function ChartsPage() {
         )}
       </Card>
 
-      {/* 2. Monthly Net Worth Velocity (Real Savings vs FX Impact + 3M Rolling Average) */}
+      {/* 2. Stacked Pillar & Currency Allocation Drift Over Time */}
+      <Card className="p-5 space-y-4">
+        <div className="flex flex-wrap items-center justify-between gap-3">
+          <div>
+            <h2 className="text-sm font-semibold flex items-center gap-2">
+              {driftDimension === 'pillar' ? (
+                <Layers className="w-4 h-4 text-[var(--accent-primary)]" />
+              ) : (
+                <Globe2 className="w-4 h-4 text-[var(--accent-primary)]" />
+              )}
+              <span>
+                {driftDimension === 'pillar'
+                  ? 'Pillar Allocation Drift Over Time'
+                  : 'Currency Exposure Drift Over Time'}
+              </span>
+            </h2>
+            <p className="text-xs text-[var(--text-secondary)] mt-0.5">
+              How your {driftDimension === 'pillar' ? 'Liquid, Investment & Blocked pillars' : 'PLN, USD, EUR & UAH exposure'} shifted across {range}
+            </p>
+          </div>
+
+          <div className="flex flex-wrap items-center gap-2">
+            {/* By Pillar | By Currency toggle */}
+            <div className="flex items-center gap-1 p-0.5 rounded-lg bg-[var(--bg-elevated)] border border-[var(--border-subtle)] text-xs">
+              <button
+                type="button"
+                onClick={() => setDriftDimension('pillar')}
+                className={cn(
+                  'px-2.5 py-1 font-medium rounded-md cursor-pointer transition-colors',
+                  driftDimension === 'pillar'
+                    ? 'bg-[var(--bg-surface)] text-[var(--text-primary)]'
+                    : 'text-[var(--text-muted)] hover:text-[var(--text-primary)]'
+                )}
+              >
+                By Pillar
+              </button>
+              <button
+                type="button"
+                onClick={() => setDriftDimension('currency')}
+                className={cn(
+                  'px-2.5 py-1 font-medium rounded-md cursor-pointer transition-colors',
+                  driftDimension === 'currency'
+                    ? 'bg-[var(--bg-surface)] text-[var(--text-primary)]'
+                    : 'text-[var(--text-muted)] hover:text-[var(--text-primary)]'
+                )}
+              >
+                By Currency
+              </button>
+            </div>
+
+            {/* 100% Share | Absolute toggle */}
+            <div className="flex items-center gap-1 p-0.5 rounded-lg bg-[var(--bg-elevated)] border border-[var(--border-subtle)] text-xs">
+              <button
+                type="button"
+                onClick={() => setDriftScale('share')}
+                className={cn(
+                  'px-2.5 py-1 font-medium rounded-md cursor-pointer transition-colors',
+                  driftScale === 'share'
+                    ? 'bg-[var(--bg-surface)] text-[var(--text-primary)]'
+                    : 'text-[var(--text-muted)] hover:text-[var(--text-primary)]'
+                )}
+              >
+                100% Share
+              </button>
+              <button
+                type="button"
+                onClick={() => setDriftScale('absolute')}
+                className={cn(
+                  'px-2.5 py-1 font-medium rounded-md cursor-pointer transition-colors',
+                  driftScale === 'absolute'
+                    ? 'bg-[var(--bg-surface)] text-[var(--text-primary)]'
+                    : 'text-[var(--text-muted)] hover:text-[var(--text-primary)]'
+                )}
+              >
+                Absolute ({baseCurrency})
+              </button>
+            </div>
+          </div>
+        </div>
+
+        <div className="h-[260px] w-full">
+          <ResponsiveContainer width="100%" height="100%">
+            <AreaChart
+              data={allocationDriftData}
+              margin={{ top: 10, right: 16, left: 6, bottom: 4 }}
+            >
+              <CartesianGrid stroke="var(--chart-grid)" strokeDasharray="3 3" vertical={false} />
+              <XAxis
+                dataKey="epochMs"
+                type="number"
+                scale="time"
+                domain={['dataMin', 'dataMax']}
+                tickFormatter={(ms: number) =>
+                  formatDisplayDate(
+                    utcNoonMsToDate(ms),
+                    range === '30D' || range === '90D' ? 'short' : 'axis'
+                  )
+                }
+                stroke="var(--chart-axis)"
+                fontSize={11}
+                tickLine={false}
+                axisLine={false}
+                minTickGap={36}
+              />
+              <YAxis
+                domain={driftScale === 'share' ? [0, 100] : ['auto', 'auto']}
+                tickFormatter={driftScale === 'share' ? maskPctAxis : maskAxis}
+                stroke="var(--chart-axis)"
+                fontSize={11}
+                tickLine={false}
+                axisLine={false}
+                width={68}
+              />
+              <Tooltip
+                content={({ active, payload }) => {
+                  if (!active || !payload || payload.length === 0) return null;
+                  const pt = payload[0].payload as AllocationDriftPoint;
+                  const activeDefs =
+                    driftDimension === 'pillar' ? PILLAR_SERIES : CURRENCY_SERIES;
+                  return (
+                    <div className="wp-card p-3 text-xs space-y-1.5 shadow-xl min-w-[210px]">
+                      <div className="font-semibold pb-1 border-b border-[var(--border-subtle)]">
+                        {formatDisplayDate(pt.date)}
+                      </div>
+                      {activeDefs.map((s) => {
+                        const absVal = pt[s.key];
+                        const pctVal = pt[s.pctKey];
+                        if (absVal <= 0 && pctVal <= 0) return null;
+                        return (
+                          <div key={s.key} className="flex items-center justify-between gap-4">
+                            <span className="inline-flex items-center gap-1.5 text-[var(--text-secondary)]">
+                              <span
+                                className="w-2 h-2 rounded-full"
+                                style={{ backgroundColor: s.color }}
+                              />
+                              <span>{s.label}</span>
+                            </span>
+                            <span className="font-mono-num font-medium">
+                              <MoneyValue amount={absVal} currency={baseCurrency} compact />{' '}
+                              <span className="text-[var(--text-muted)]">
+                                ({pctVal.toFixed(1)}%)
+                              </span>
+                            </span>
+                          </div>
+                        );
+                      })}
+                    </div>
+                  );
+                }}
+              />
+              {(driftDimension === 'pillar' ? PILLAR_SERIES : CURRENCY_SERIES).map((s) => (
+                <Area
+                  key={s.key}
+                  type="monotone"
+                  stackId="drift"
+                  dataKey={driftScale === 'share' ? s.pctKey : s.key}
+                  stroke={s.color}
+                  strokeWidth={1.5}
+                  fill={s.color}
+                  fillOpacity={0.28}
+                  dot={false}
+                  isAnimationActive={false}
+                />
+              ))}
+            </AreaChart>
+          </ResponsiveContainer>
+        </div>
+
+        {/* Latest Snapshot Legend Summary */}
+        {latestDriftPoint && (
+          <div className="grid grid-cols-2 sm:grid-cols-4 gap-2.5 pt-2 border-t border-[var(--border-subtle)]">
+            {driftDimension === 'pillar'
+              ? PILLAR_SERIES.map((s) => (
+                  <div
+                    key={s.key}
+                    className="wp-panel px-3 py-2 flex items-center justify-between gap-2 text-xs"
+                  >
+                    <span className="inline-flex items-center gap-2 text-[var(--text-secondary)]">
+                      <span
+                        className="w-2.5 h-2.5 rounded-full shrink-0"
+                        style={{ backgroundColor: s.color }}
+                      />
+                      <span>{s.label}</span>
+                    </span>
+                    <span className="font-mono-num font-semibold">
+                      {privacyBlur ? '••%' : `${latestDriftPoint[s.pctKey].toFixed(1)}%`}
+                    </span>
+                  </div>
+                ))
+              : currencyExposure.map((item) => (
+                  <div
+                    key={item.currency}
+                    className="wp-panel px-3 py-2 flex items-center justify-between gap-2 text-xs"
+                  >
+                    <div className="flex items-center gap-2">
+                      <span
+                        className="w-2.5 h-2.5 rounded-full shrink-0"
+                        style={{
+                          backgroundColor: CURRENCY_COLORS[item.currency] ?? '#10b981',
+                        }}
+                      />
+                      <div>
+                        <div className="font-semibold">{item.currency}</div>
+                        <div className="text-[10px] text-[var(--text-muted)] font-mono-num">
+                          <MoneyValue amount={item.nativeAmount} currency={item.currency} />
+                        </div>
+                      </div>
+                    </div>
+                    <div className="text-right font-mono-num">
+                      <div className="font-semibold">
+                        {privacyBlur ? '••%' : `${item.percentage.toFixed(1)}%`}
+                      </div>
+                      <div className="text-[10px] text-[var(--text-muted)]">
+                        <MoneyValue amount={item.baseAmount} currency={baseCurrency} compact />
+                      </div>
+                    </div>
+                  </div>
+                ))}
+          </div>
+        )}
+      </Card>
+
+      {/* 3. Monthly Net Worth Velocity (Scoped to selected range) */}
       <Card className="p-5 space-y-4">
         <div className="flex flex-wrap items-center justify-between gap-2">
           <div>
             <h2 className="text-sm font-semibold flex items-center gap-2">
               <TrendingUp className="w-4 h-4 text-[var(--accent-primary)]" />
-              <span>Monthly Net Worth Velocity</span>
+              <span>Monthly Net Worth Velocity ({range})</span>
             </h2>
             <p className="text-xs text-[var(--text-secondary)] mt-0.5">
-              Decomposed into Real Savings vs FX Impact with 3-month rolling average
+              Time-weighted monthly Real Savings vs FX Impact with FX-stripped 3-month rolling average
             </p>
           </div>
 
@@ -769,7 +1093,7 @@ export function ChartsPage() {
             </span>
             <span className="inline-flex items-center gap-1.5">
               <span className="w-3 h-0.5 bg-[#fbbf24]" />
-              3M Rolling Avg
+              3M Real Avg
             </span>
           </div>
         </div>
@@ -808,12 +1132,14 @@ export function ChartsPage() {
                     if (!active || !payload || payload.length === 0) return null;
                     const row = payload[0].payload as (typeof monthlyVelocity)[number];
                     return (
-                      <div className="wp-card p-3 text-xs space-y-1.5 shadow-xl min-w-[195px]">
-                        <div className="font-semibold pb-1 border-b border-[var(--border-subtle)]">
-                          {row.monthLabel}
+                      <div className="wp-card p-3 text-xs space-y-1.5 shadow-xl min-w-[205px]">
+                        <div className="flex items-center justify-between gap-2 pb-1 border-b border-[var(--border-subtle)]">
+                          <span className="font-semibold">{row.monthLabel}</span>
+                          {row.isPartialMonth && <Badge tone="amber">In Progress</Badge>}
+                          {row.isInterpolated && <Badge tone="neutral">Time-Split</Badge>}
                         </div>
                         <div className="flex justify-between gap-4">
-                          <span className="text-[var(--text-secondary)]">Total Velocity</span>
+                          <span className="text-[var(--text-secondary)]">Total Delta</span>
                           <span className="font-mono-num font-semibold">
                             <MoneyValue amount={row.totalDelta} currency={baseCurrency} signed />
                           </span>
@@ -831,7 +1157,7 @@ export function ChartsPage() {
                           </span>
                         </div>
                         <div className="flex justify-between gap-4 pt-1 border-t border-[var(--border-subtle)]">
-                          <span className="text-[var(--text-secondary)]">3M Rolling Avg</span>
+                          <span className="text-[var(--text-secondary)]">3M Real Avg</span>
                           <span className="font-mono-num text-[#fbbf24]">
                             <MoneyValue amount={row.rolling3mAvg} currency={baseCurrency} signed />
                           </span>
@@ -870,162 +1196,47 @@ export function ChartsPage() {
         )}
       </Card>
 
-      {/* 3. Allocation & Currency Exposure Row */}
-      <div className="grid grid-cols-1 lg:grid-cols-3 gap-5">
-        {/* Pillar Donut */}
-        <Card className="p-5 space-y-4">
+      {/* 4. Per-Account Growth & FX Attribution Waterfall */}
+      <Card className="p-5 space-y-4">
+        <div className="flex flex-wrap items-center justify-between gap-3">
           <div>
-            <h2 className="text-sm font-semibold">Pillar Allocation</h2>
+            <h2 className="text-sm font-semibold flex items-center gap-2">
+              <Sparkles className="w-4 h-4 text-[var(--accent-primary)]" />
+              <span>Per-Account Growth &amp; FX Attribution ({range})</span>
+            </h2>
             <p className="text-xs text-[var(--text-secondary)] mt-0.5">
-              Liquid vs Investment vs Blocked capital
+              Which accounts drove your Net Worth change — split into Real Growth vs. FX Impact
             </p>
           </div>
 
-          <div className="h-[190px]">
-            <ResponsiveContainer width="100%" height="100%">
-              <PieChart>
-                <Pie
-                  data={pillarDonutData}
-                  dataKey="value"
-                  nameKey="name"
-                  cx="50%"
-                  cy="50%"
-                  innerRadius={52}
-                  outerRadius={78}
-                  paddingAngle={2}
-                  isAnimationActive={false}
-                >
-                  {pillarDonutData.map((entry) => (
-                    <Cell key={entry.name} fill={entry.color} stroke="none" />
-                  ))}
-                </Pie>
-                <Tooltip
-                  content={({ active, payload }) => {
-                    if (!active || !payload || payload.length === 0) return null;
-                    const item = payload[0].payload as {
-                      name: string;
-                      value: number;
-                      color: string;
-                    };
-                    return (
-                      <div className="wp-card px-3 py-2 text-xs shadow-xl space-y-0.5">
-                        <div className="flex items-center gap-2 font-semibold text-[var(--text-primary)]">
-                          <span
-                            className="w-2 h-2 rounded-full shrink-0"
-                            style={{ backgroundColor: item.color }}
-                          />
-                          <span>{item.name}</span>
-                        </div>
-                        <div className="font-mono-num text-[var(--text-secondary)]">
-                          <MoneyValue amount={item.value} currency={baseCurrency} />
-                        </div>
-                      </div>
-                    );
-                  }}
-                />
-              </PieChart>
-            </ResponsiveContainer>
+          <div className="flex items-center gap-3 text-xs text-[var(--text-secondary)]">
+            <span className="inline-flex items-center gap-1.5">
+              <span className="w-2.5 h-2.5 rounded-xs bg-[#10b981]" />
+              Real Growth
+            </span>
+            <span className="inline-flex items-center gap-1.5">
+              <span className="w-2.5 h-2.5 rounded-xs bg-[#22d3ee]" />
+              FX Impact
+            </span>
           </div>
+        </div>
 
-          <div className="space-y-2">
-            {pillarDonutData.map((p) => {
-              const total = pillarDonutData.reduce((s, x) => s + x.value, 0);
-              const pct = total > 0 ? (p.value / total) * 100 : 0;
-              return (
-                <div key={p.name} className="flex items-center justify-between text-xs">
-                  <span className="flex items-center gap-2 text-[var(--text-secondary)]">
-                    <span
-                      className="w-2.5 h-2.5 rounded-full"
-                      style={{ backgroundColor: p.color }}
-                    />
-                    <span>{p.name}</span>
-                  </span>
-                  <span className="font-mono-num font-medium">
-                    <MoneyValue amount={p.value} currency={baseCurrency} compact />{' '}
-                    <span className="text-[var(--text-muted)]">({pct.toFixed(1)}%)</span>
-                  </span>
-                </div>
-              );
-            })}
+        {sortedSnapshots.length < 2 || waterfallAccounts.length === 0 ? (
+          <div className="py-8 text-center text-xs text-[var(--text-muted)]">
+            Log at least two snapshots with balance or FX movement in this range to view per-account attribution.
           </div>
-        </Card>
-
-        {/* Currency Exposure Breakdown */}
-        <Card className="p-5 space-y-4">
-          <div>
-            <h2 className="text-sm font-semibold">Currency Exposure</h2>
-            <p className="text-xs text-[var(--text-secondary)] mt-0.5">
-              Share of Net Worth by native account currency
-            </p>
-          </div>
-
-          <div className="h-3 w-full rounded-full bg-[var(--bg-elevated)] overflow-hidden flex">
-            {currencyExposure
-              .filter((c) => c.percentage > 0)
-              .map((c) => (
-                <div
-                  key={c.currency}
-                  style={{
-                    width: `${c.percentage}%`,
-                    backgroundColor: CURRENCY_COLORS[c.currency] ?? '#10b981',
-                  }}
-                  title={`${c.currency}: ${c.percentage}%`}
-                />
-              ))}
-          </div>
-
-          <div className="space-y-2.5 pt-1">
-            {currencyExposure.map((item) => (
-              <div
-                key={item.currency}
-                className="wp-panel px-3.5 py-2.5 flex items-center justify-between text-xs"
-              >
-                <div className="flex items-center gap-2.5">
-                  <span
-                    className="w-2.5 h-2.5 rounded-full"
-                    style={{ backgroundColor: CURRENCY_COLORS[item.currency] }}
-                  />
-                  <div>
-                    <div className="font-semibold">{item.currency}</div>
-                    <div className="text-[11px] text-[var(--text-muted)] font-mono-num">
-                      <MoneyValue amount={item.nativeAmount} currency={item.currency} />
-                    </div>
-                  </div>
-                </div>
-                <div className="text-right font-mono-num">
-                  <div className="font-semibold">{item.percentage.toFixed(1)}%</div>
-                  <div className="text-[11px] text-[var(--text-muted)]">
-                    <MoneyValue amount={item.baseAmount} currency={baseCurrency} />
-                  </div>
-                </div>
-              </div>
-            ))}
-          </div>
-        </Card>
-
-        {/* Ranked Account Balances Horizontal Bar Chart */}
-        <Card className="p-5 space-y-4">
-          <div className="flex items-center justify-between">
-            <div>
-              <h2 className="text-sm font-semibold">Ranked Accounts</h2>
-              <p className="text-xs text-[var(--text-secondary)] mt-0.5">
-                Converted to {baseCurrency}
-              </p>
-            </div>
-            <Sparkles className="w-4 h-4 text-[var(--text-muted)]" />
-          </div>
-
-          {rankedAccounts.length === 0 ? (
-            <div className="py-10 text-center text-xs text-[var(--text-muted)]">
-              No positive account balances
-            </div>
-          ) : (
-            <div className="h-[260px] w-full">
+        ) : (
+          <div className="grid grid-cols-1 lg:grid-cols-5 gap-5 items-start">
+            <div
+              className="lg:col-span-3 w-full"
+              style={{ height: `${Math.max(220, waterfallAccounts.length * 38)}px` }}
+            >
               <ResponsiveContainer width="100%" height="100%">
                 <BarChart
-                  data={rankedAccounts.slice(0, 8)}
+                  data={waterfallAccounts}
                   layout="vertical"
-                  margin={{ top: 4, right: 16, left: 4, bottom: 4 }}
+                  stackOffset="sign"
+                  margin={{ top: 6, right: 16, left: 6, bottom: 6 }}
                 >
                   <CartesianGrid
                     stroke="var(--chart-grid)"
@@ -1042,53 +1253,162 @@ export function ChartsPage() {
                   />
                   <YAxis
                     type="category"
-                    dataKey="name"
-                    width={96}
+                    dataKey="accountName"
+                    width={118}
                     stroke="var(--chart-axis)"
                     fontSize={11}
                     tickLine={false}
                     axisLine={false}
                   />
+                  <ReferenceLine x={0} stroke="var(--border-strong)" />
                   <Tooltip
                     cursor={{ fill: 'var(--bg-elevated)', opacity: 0.45 }}
                     content={({ active, payload }) => {
                       if (!active || !payload || payload.length === 0) return null;
-                      const acc = payload[0].payload as {
-                        name: string;
-                        currency: string;
-                        color: string;
-                        baseBalance: number;
-                      };
+                      const acc = payload[0].payload as RangeAccountAttributionItem;
                       return (
-                        <div className="wp-card px-3 py-2 text-xs shadow-xl space-y-0.5">
-                          <div className="flex items-center gap-2 font-semibold text-[var(--text-primary)]">
-                            <span
-                              className="w-2 h-2 rounded-full shrink-0"
-                              style={{ backgroundColor: acc.color }}
-                            />
-                            <span>{acc.name}</span>
-                            <span className="text-[10px] font-mono-num text-[var(--text-muted)]">
-                              ({acc.currency})
+                        <div className="wp-card p-3 text-xs shadow-xl space-y-1.5 min-w-[225px]">
+                          <div className="flex items-center justify-between gap-2 pb-1 border-b border-[var(--border-subtle)]">
+                            <span className="inline-flex items-center gap-1.5 font-semibold">
+                              <span
+                                className="w-2 h-2 rounded-full"
+                                style={{ backgroundColor: acc.color }}
+                              />
+                              <span>{acc.accountName}</span>
+                            </span>
+                            <span className="font-mono-num text-[10px] text-[var(--text-muted)]">
+                              {acc.currency}
                             </span>
                           </div>
-                          <div className="font-mono-num text-[var(--text-secondary)]">
-                            <MoneyValue amount={acc.baseBalance} currency={baseCurrency} />
+                          <div className="flex justify-between gap-4">
+                            <span className="text-[var(--text-secondary)]">Total Delta</span>
+                            <span className="font-mono-num font-semibold">
+                              <MoneyValue
+                                amount={acc.totalDeltaBase}
+                                currency={baseCurrency}
+                                signed
+                              />
+                            </span>
+                          </div>
+                          <div className="flex justify-between gap-4">
+                            <span className="text-[var(--text-secondary)]">Real Growth</span>
+                            <span className="font-mono-num text-[#10b981]">
+                              <MoneyValue
+                                amount={acc.realGrowthBase}
+                                currency={baseCurrency}
+                                signed
+                              />
+                            </span>
+                          </div>
+                          <div className="flex justify-between gap-4">
+                            <span className="text-[var(--text-secondary)]">FX Impact</span>
+                            <span className="font-mono-num text-[#22d3ee]">
+                              <MoneyValue
+                                amount={acc.fxImpactBase}
+                                currency={baseCurrency}
+                                signed
+                              />
+                            </span>
+                          </div>
+                          <div className="flex justify-between gap-4 pt-1 border-t border-[var(--border-subtle)] text-[11px]">
+                            <span className="text-[var(--text-muted)]">Current Balance</span>
+                            <span className="font-mono-num text-[var(--text-secondary)]">
+                              <MoneyValue
+                                amount={acc.endBalanceNative}
+                                currency={acc.currency}
+                              />
+                            </span>
                           </div>
                         </div>
                       );
                     }}
                   />
-                  <Bar dataKey="baseBalance" radius={[0, 4, 4, 0]} maxBarSize={22} isAnimationActive={false}>
-                    {rankedAccounts.slice(0, 8).map((entry) => (
-                      <Cell key={entry.id} fill={entry.color} />
-                    ))}
-                  </Bar>
+                  <Bar
+                    dataKey="realGrowthBase"
+                    stackId="acctAttr"
+                    fill="#10b981"
+                    radius={[0, 3, 3, 0]}
+                    maxBarSize={20}
+                    isAnimationActive={false}
+                  />
+                  <Bar
+                    dataKey="fxImpactBase"
+                    stackId="acctAttr"
+                    fill="#22d3ee"
+                    radius={[0, 3, 3, 0]}
+                    maxBarSize={20}
+                    isAnimationActive={false}
+                  />
                 </BarChart>
               </ResponsiveContainer>
             </div>
-          )}
-        </Card>
-      </div>
+
+            <div className="lg:col-span-2 space-y-2 max-h-[380px] overflow-y-auto pr-1">
+              {rangeAttribution.perAccount.map((acc) => (
+                <div
+                  key={acc.accountId}
+                  className="wp-panel px-3 py-2.5 space-y-1.5 text-xs"
+                >
+                  <div className="flex items-center justify-between gap-2">
+                    <div className="flex items-center gap-2 min-w-0">
+                      <span
+                        className="w-2.5 h-2.5 rounded-full shrink-0"
+                        style={{ backgroundColor: acc.color }}
+                      />
+                      <span className="font-semibold truncate">{acc.accountName}</span>
+                      <PillarBadge pillar={acc.pillar} />
+                    </div>
+                    <span
+                      className={cn(
+                        'font-mono-num font-semibold shrink-0',
+                        acc.totalDeltaBase > 0
+                          ? 'text-[var(--positive)]'
+                          : acc.totalDeltaBase < 0
+                            ? 'text-[var(--negative)]'
+                            : 'text-[var(--text-secondary)]'
+                      )}
+                    >
+                      <MoneyValue
+                        amount={acc.totalDeltaBase}
+                        currency={baseCurrency}
+                        signed
+                      />
+                    </span>
+                  </div>
+
+                  <div className="flex flex-wrap items-center justify-between gap-2 text-[11px] text-[var(--text-muted)] tabular-nums">
+                    <span>
+                      <MoneyValue amount={acc.endBalanceNative} currency={acc.currency} />
+                    </span>
+                    <div className="flex items-center gap-2.5">
+                      <span className="text-[#10b981]">
+                        Real:{' '}
+                        <MoneyValue
+                          amount={acc.realGrowthBase}
+                          currency={baseCurrency}
+                          signed
+                          compact
+                        />
+                      </span>
+                      {Math.abs(acc.fxImpactBase) > 0.01 && (
+                        <span className="text-[#22d3ee]">
+                          FX:{' '}
+                          <MoneyValue
+                            amount={acc.fxImpactBase}
+                            currency={baseCurrency}
+                            signed
+                            compact
+                          />
+                        </span>
+                      )}
+                    </div>
+                  </div>
+                </div>
+              ))}
+            </div>
+          </div>
+        )}
+      </Card>
     </div>
   );
 }

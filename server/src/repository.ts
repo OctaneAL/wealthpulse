@@ -1,11 +1,14 @@
 import { asc, desc, eq } from 'drizzle-orm';
 import { getTodayInTimeZone } from '../../shared/dates';
+import { isValidFxRates } from '../../shared/fx';
 import type {
   Account,
   Currency,
   Debt,
+  FxRates,
   Milestone,
   Snapshot,
+  SnapshotFxBackfillSummary,
   UserSettings,
 } from '../../shared/schemas';
 import type { AppDb } from './db/client';
@@ -17,6 +20,7 @@ import {
   snapshots,
   userSettings,
 } from './db/schema';
+import { fxService, type FxService } from './fx';
 import { isFirestoreImportConfigured } from './importer';
 
 export function serializeAccount(row: typeof accounts.$inferSelect): Account {
@@ -181,4 +185,86 @@ export async function listMilestones(db: AppDb): Promise<Milestone[]> {
 
 export function getWarsawToday(): string {
   return getTodayInTimeZone('Europe/Warsaw');
+}
+
+/**
+ * Concurrency-limited historical FX rate backfill for legacy snapshots where `fxRates` is `null` (or invalid).
+ * Uses `FxService.fetchHistoricalRatesOrNull` so only authentic date-matched historical FX rates are saved.
+ */
+export async function backfillMissingSnapshotFxRates(
+  db: AppDb,
+  fx: FxService = fxService,
+  options?: { concurrency?: number; todayStr?: string }
+): Promise<SnapshotFxBackfillSummary> {
+  const rows = await db
+    .select({
+      id: snapshots.id,
+      date: snapshots.date,
+      fxRates: snapshots.fxRates,
+    })
+    .from(snapshots)
+    .orderBy(asc(snapshots.date));
+
+  const missingRows = rows.filter((r) => !r.fxRates || !isValidFxRates(r.fxRates));
+  if (missingRows.length === 0) {
+    return {
+      evaluatedCount: 0,
+      updatedCount: 0,
+      skippedCount: 0,
+    };
+  }
+
+  const todayStr = options?.todayStr ?? getWarsawToday();
+  const concurrency = Math.max(1, Math.min(8, options?.concurrency ?? 4));
+  const uniqueDates = Array.from(new Set(missingRows.map((r) => r.date)));
+  const resolvedByDate = new Map<string, FxRates>();
+
+  let cursor = 0;
+  const worker = async () => {
+    while (cursor < uniqueDates.length) {
+      const idx = cursor++;
+      const dateStr = uniqueDates[idx];
+      if (!dateStr) continue;
+      if (typeof fx.fetchHistoricalRatesOrNull === 'function') {
+        const hit = await fx.fetchHistoricalRatesOrNull(dateStr, todayStr);
+        if (hit && isValidFxRates(hit.rates)) {
+          resolvedByDate.set(dateStr, hit.rates);
+        }
+      } else if (typeof fx.getRatesForDate === 'function') {
+        const quote = await fx.getRatesForDate(dateStr, todayStr);
+        if (quote && quote.source !== 'fallback' && isValidFxRates(quote.rates)) {
+          resolvedByDate.set(dateStr, quote.rates);
+        }
+      }
+    }
+  };
+
+  await Promise.all(
+    Array.from({ length: Math.min(concurrency, uniqueDates.length) }, () => worker())
+  );
+
+  const updates: Array<{ id: string; rates: FxRates }> = [];
+  for (const row of missingRows) {
+    const rates = resolvedByDate.get(row.date);
+    if (rates) {
+      updates.push({ id: row.id, rates });
+    }
+  }
+
+  if (updates.length > 0) {
+    await db.transaction(async (tx) => {
+      for (const u of updates) {
+        await tx
+          .update(snapshots)
+          .set({ fxRates: u.rates })
+          .where(eq(snapshots.id, u.id));
+      }
+    });
+  }
+
+  return {
+    evaluatedCount: missingRows.length,
+    updatedCount: updates.length,
+    skippedCount: missingRows.length - updates.length,
+  };
 }

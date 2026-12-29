@@ -128,6 +128,13 @@ export const api = {
     request<{ ok: boolean; id: string }>(`/api/snapshots/${encodeURIComponent(id)}`, {
       method: 'DELETE',
     }),
+  backfillSnapshotFx: () =>
+    request<{
+      summary: import('@shared/schemas').SnapshotFxBackfillSummary;
+      snapshots: Snapshot[];
+    }>('/api/snapshots/backfill-fx', {
+      method: 'POST',
+    }),
 
   createDebt: (input: CreateDebtInput) =>
     request<Debt>('/api/debts', {

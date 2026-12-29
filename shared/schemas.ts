@@ -169,6 +169,12 @@ export interface FxQuoteResponse {
   fetchedAt: string;
 }
 
+export interface SnapshotFxBackfillSummary {
+  evaluatedCount: number;
+  updatedCount: number;
+  skippedCount: number;
+}
+
 export interface FirestoreImportSummary {
   accountsImported: number;
   snapshotsImported: number;
@@ -181,6 +187,7 @@ export interface FirestoreImportSummary {
   milestonesImported: number;
   baseCurrency: Currency;
   pkoLinkedAccountName: string | null;
+  fxBackfilledCount?: number;
 }
 
 export interface MilestoneProjectionItem {

@@ -11,6 +11,7 @@ import {
   Keyboard,
   Landmark,
   Plus,
+  RefreshCw,
   Trash2,
 } from 'lucide-react';
 import {
@@ -59,6 +60,7 @@ export function SettingsPage() {
     reorderAccounts,
     deleteAccount,
     importFirestore,
+    backfillSnapshotFx,
     privacyBlur,
     togglePrivacyBlur,
     theme,
@@ -80,9 +82,15 @@ export function SettingsPage() {
   const [formError, setFormError] = useState<string | null>(null);
   const [submitting, setSubmitting] = useState(false);
 
-  // Firestore import state
+  // Firestore import & FX backfill state
   const [importing, setImporting] = useState(false);
   const [importSummary, setImportSummary] = useState<FirestoreImportSummary | null>(null);
+  const [backfillingFx, setBackfillingFx] = useState(false);
+
+  const missingFxSnapshotsCount = useMemo(
+    () => snapshots.filter((s) => !s.fxRates).length,
+    [snapshots]
+  );
 
   const editingAccountHasBalances = useMemo(
     () =>
@@ -196,6 +204,20 @@ export function SettingsPage() {
       pushToast(err instanceof Error ? err.message : 'Firestore import failed', 'error');
     } finally {
       setImporting(false);
+    }
+  };
+
+  const handleBackfillFx = async () => {
+    setBackfillingFx(true);
+    try {
+      await backfillSnapshotFx();
+    } catch (err) {
+      pushToast(
+        err instanceof Error ? err.message : 'Failed to backfill historical FX rates',
+        'error'
+      );
+    } finally {
+      setBackfillingFx(false);
     }
   };
 
@@ -407,6 +429,9 @@ export function SettingsPage() {
                 </div>
                 <div>Milestones: <strong>{importSummary.milestonesImported}</strong></div>
                 <div>Base Cur: <strong>{importSummary.baseCurrency}</strong></div>
+                {importSummary.fxBackfilledCount !== undefined && (
+                  <div>FX Backfilled: <strong>{importSummary.fxBackfilledCount}</strong></div>
+                )}
               </div>
               {importSummary.pkoLinkedAccountName && (
                 <div className="text-[11px] text-[var(--text-secondary)]">
@@ -429,7 +454,7 @@ export function SettingsPage() {
           </div>
         </Card>
 
-        {/* 1-Click Full JSON & CSV Export */}
+        {/* 1-Click Full JSON & CSV Export + Historical FX Backfill */}
         <Card className="p-5 space-y-4 flex flex-col justify-between">
           <div className="space-y-3">
             <div className="flex items-center gap-2.5">
@@ -437,9 +462,9 @@ export function SettingsPage() {
                 <Download className="w-4 h-4 text-[var(--text-primary)]" />
               </div>
               <div>
-                <h2 className="text-sm font-semibold">1-Click Data Portability</h2>
+                <h2 className="text-sm font-semibold">1-Click Data Portability &amp; FX Repair</h2>
                 <p className="text-xs text-[var(--text-secondary)]">
-                  Own your financial timeline in open JSON and CSV formats
+                  Open JSON &amp; CSV backups plus date-matched historical FX rate backfilling
                 </p>
               </div>
             </div>
@@ -449,6 +474,42 @@ export function SettingsPage() {
               FX rates, debts, milestones, PKO transactions, and category rules — or download
               spreadsheet-ready CSV exports of historical snapshots and PKO expenses.
             </p>
+
+            <div className="wp-panel p-3 flex flex-wrap items-center justify-between gap-3 text-xs">
+              <div className="space-y-0.5">
+                <div className="flex items-center gap-2 font-medium text-[var(--text-primary)]">
+                  <span>Historical Snapshot FX Rates</span>
+                  {snapshots.length > 0 && (
+                    <Badge tone={missingFxSnapshotsCount === 0 ? 'positive' : 'amber'}>
+                      {missingFxSnapshotsCount === 0
+                        ? `All ${snapshots.length} complete`
+                        : `${missingFxSnapshotsCount} missing FX`}
+                    </Badge>
+                  )}
+                </div>
+                <p className="text-[11px] text-[var(--text-muted)]">
+                  Stamps date-matched historical USD/PLN/EUR/UAH rates onto legacy snapshots so Real
+                  Savings vs. FX attribution is exact.
+                </p>
+              </div>
+
+              <Button
+                id="backfill-snapshot-fx-btn"
+                size="sm"
+                variant={missingFxSnapshotsCount > 0 ? 'primary' : 'secondary'}
+                disabled={backfillingFx || snapshots.length === 0}
+                onClick={() => void handleBackfillFx()}
+              >
+                <RefreshCw className={cn('w-3.5 h-3.5', backfillingFx && 'animate-spin')} />
+                <span>
+                  {backfillingFx
+                    ? 'Backfilling FX...'
+                    : missingFxSnapshotsCount > 0
+                      ? `Backfill FX (${missingFxSnapshotsCount})`
+                      : 'Verify Historical FX'}
+                </span>
+              </Button>
+            </div>
           </div>
 
           <div className="flex flex-wrap items-center gap-2.5">

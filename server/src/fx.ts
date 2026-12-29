@@ -43,25 +43,29 @@ export class FxService {
   }
 
   /**
-   * Fetches historical FX rates for a backdated `'YYYY-MM-DD'` snapshot date,
-   * falling back gracefully to live/cached/fallback rates if historical data is unavailable.
+   * Fetches exact date-matched historical FX rates for `'YYYY-MM-DD'`, returning `null`
+   * if the historical CDN archives do not have that date (or are offline) so backfills
+   * never stamp today's rates onto older historical snapshots.
    */
-  async getRatesForDate(
+  async fetchHistoricalRatesOrNull(
     dateStr: string,
     todayStr: string,
     nowMs: number = Date.now()
-  ): Promise<FxQuoteResponse> {
-    if (!/^\d{4}-\d{2}-\d{2}$/.test(dateStr) || dateStr >= todayStr) {
-      return this.getRates(nowMs);
+  ): Promise<{ rates: FxRates; source: 'live' | 'cache' } | null> {
+    if (!/^\d{4}-\d{2}-\d{2}$/.test(dateStr)) {
+      return null;
+    }
+
+    if (dateStr >= todayStr) {
+      const live = await this.getRates(nowMs);
+      return live.source !== 'fallback'
+        ? { rates: live.rates, source: live.source }
+        : null;
     }
 
     const cached = this.historicalCache.get(dateStr);
     if (cached) {
-      return {
-        rates: cached,
-        source: 'cache',
-        fetchedAt: new Date(nowMs).toISOString(),
-      };
+      return { rates: cached, source: 'cache' };
     }
 
     const historicalUrls = [
@@ -89,17 +93,38 @@ export class FxService {
             }
           }
           this.historicalCache.set(dateStr, parsed);
-          return {
-            rates: parsed,
-            source: 'live',
-            fetchedAt: new Date(nowMs).toISOString(),
-          };
+          return { rates: parsed, source: 'live' };
         }
       } catch {
-        // Try secondary historical mirror or graceful fallback
+        // Try secondary historical mirror
       } finally {
         clearTimeout(timeout);
       }
+    }
+
+    return null;
+  }
+
+  /**
+   * Fetches historical FX rates for a backdated `'YYYY-MM-DD'` snapshot date,
+   * falling back gracefully to live/cached/fallback rates if historical data is unavailable.
+   */
+  async getRatesForDate(
+    dateStr: string,
+    todayStr: string,
+    nowMs: number = Date.now()
+  ): Promise<FxQuoteResponse> {
+    if (!/^\d{4}-\d{2}-\d{2}$/.test(dateStr) || dateStr >= todayStr) {
+      return this.getRates(nowMs);
+    }
+
+    const exact = await this.fetchHistoricalRatesOrNull(dateStr, todayStr, nowMs);
+    if (exact) {
+      return {
+        rates: exact.rates,
+        source: exact.source,
+        fetchedAt: new Date(nowMs).toISOString(),
+      };
     }
 
     return this.getRates(nowMs);

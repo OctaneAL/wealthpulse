@@ -517,7 +517,7 @@ export function WealthProvider({ children }: { children: React.ReactNode }) {
     await refreshData();
     const fxNote =
       (summary.fxBackfilledCount ?? 0) > 0
-        ? ` · ${summary.fxBackfilledCount} historical FX snapshots backfilled`
+        ? ` · ${summary.fxBackfilledCount} past exchange-rate snapshots synced`
         : '';
     pushToast(
       `Imported ${summary.accountsImported} accounts & ${summary.snapshotsImported} snapshots${fxNote}`
@@ -529,10 +529,10 @@ export function WealthProvider({ children }: { children: React.ReactNode }) {
     const res = await api.backfillSnapshotFx();
     setSnapshots(res.snapshots);
     if (res.summary.evaluatedCount === 0) {
-      pushToast('All snapshots already have historical FX rates', 'info');
+      pushToast('All snapshots already have historical exchange rates', 'info');
     } else {
       pushToast(
-        `Backfilled historical FX rates for ${res.summary.updatedCount} of ${res.summary.evaluatedCount} snapshot(s)`
+        `Synced historical exchange rates for ${res.summary.updatedCount} of ${res.summary.evaluatedCount} snapshot(s)`
       );
     }
     return res.summary;

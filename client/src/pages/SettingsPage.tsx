@@ -430,7 +430,7 @@ export function SettingsPage() {
                 <div>Milestones: <strong>{importSummary.milestonesImported}</strong></div>
                 <div>Base Cur: <strong>{importSummary.baseCurrency}</strong></div>
                 {importSummary.fxBackfilledCount !== undefined && (
-                  <div>FX Backfilled: <strong>{importSummary.fxBackfilledCount}</strong></div>
+                  <div>Past Rates Synced: <strong>{importSummary.fxBackfilledCount}</strong></div>
                 )}
               </div>
               {importSummary.pkoLinkedAccountName && (
@@ -454,7 +454,7 @@ export function SettingsPage() {
           </div>
         </Card>
 
-        {/* 1-Click Full JSON & CSV Export + Historical FX Backfill */}
+        {/* 1-Click Full JSON & CSV Export + Historical Exchange Rates */}
         <Card className="p-5 space-y-4 flex flex-col justify-between">
           <div className="space-y-3">
             <div className="flex items-center gap-2.5">
@@ -462,34 +462,33 @@ export function SettingsPage() {
                 <Download className="w-4 h-4 text-[var(--text-primary)]" />
               </div>
               <div>
-                <h2 className="text-sm font-semibold">1-Click Data Portability &amp; FX Repair</h2>
+                <h2 className="text-sm font-semibold">Backups &amp; Historical Exchange Rates</h2>
                 <p className="text-xs text-[var(--text-secondary)]">
-                  Open JSON &amp; CSV backups plus date-matched historical FX rate backfilling
+                  Open JSON &amp; CSV exports plus past exchange-rate syncing for old snapshots
                 </p>
               </div>
             </div>
 
             <p className="text-xs text-[var(--text-secondary)] leading-relaxed">
-              Export a complete structured JSON backup of all settings, accounts, snapshots, stored
-              FX rates, debts, milestones, PKO transactions, and category rules — or download
-              spreadsheet-ready CSV exports of historical snapshots and PKO expenses.
+              Export a complete JSON backup of all settings, accounts, snapshots, exchange rates,
+              debts, milestones, PKO transactions, and category rules — or download spreadsheet-ready
+              CSV files.
             </p>
 
             <div className="wp-panel p-3 flex flex-wrap items-center justify-between gap-3 text-xs">
               <div className="space-y-0.5">
                 <div className="flex items-center gap-2 font-medium text-[var(--text-primary)]">
-                  <span>Historical Snapshot FX Rates</span>
+                  <span>Historical Exchange Rates</span>
                   {snapshots.length > 0 && (
                     <Badge tone={missingFxSnapshotsCount === 0 ? 'positive' : 'amber'}>
                       {missingFxSnapshotsCount === 0
                         ? `All ${snapshots.length} complete`
-                        : `${missingFxSnapshotsCount} missing FX`}
+                        : `${missingFxSnapshotsCount} missing rates`}
                     </Badge>
                   )}
                 </div>
                 <p className="text-[11px] text-[var(--text-muted)]">
-                  Stamps date-matched historical USD/PLN/EUR/UAH rates onto legacy snapshots so Real
-                  Savings vs. FX attribution is exact.
+                  Fills in missing past USD / PLN / EUR / UAH exchange rates on older imported snapshots.
                 </p>
               </div>
 
@@ -503,10 +502,10 @@ export function SettingsPage() {
                 <RefreshCw className={cn('w-3.5 h-3.5', backfillingFx && 'animate-spin')} />
                 <span>
                   {backfillingFx
-                    ? 'Backfilling FX...'
+                    ? 'Syncing Rates...'
                     : missingFxSnapshotsCount > 0
-                      ? `Backfill FX (${missingFxSnapshotsCount})`
-                      : 'Verify Historical FX'}
+                      ? `Sync Past Rates (${missingFxSnapshotsCount})`
+                      : 'Check Past Rates'}
                 </span>
               </Button>
             </div>

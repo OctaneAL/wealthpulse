@@ -192,20 +192,36 @@ export function AttributionBadges({
   currency: Currency;
 }) {
   const { privacyBlur } = useWealth();
+  const showRatesBadge = Math.abs(fxImpact) >= 1;
+
   return (
     <div className="flex flex-wrap items-center gap-1.5 text-[11px]">
-      <Badge tone={realGrowth >= 0 ? 'positive' : 'negative'}>
-        <span>Real:</span>
+      <Badge
+        tone={realGrowth >= 0 ? 'positive' : 'negative'}
+      >
+        <span title="Real savings and investment gains (excluding exchange-rate moves)">
+          Real:
+        </span>
         <span className={cn('font-semibold', privacyBlur && 'privacy-blur')}>
-          {formatMoney(realGrowth, currency, { signed: true, compact: Math.abs(realGrowth) >= 10000 })}
+          {formatMoney(realGrowth, currency, {
+            signed: true,
+            compact: Math.abs(realGrowth) >= 10000,
+          })}
         </span>
       </Badge>
-      <Badge tone="fx">
-        <span>FX:</span>
-        <span className={cn('font-semibold', privacyBlur && 'privacy-blur')}>
-          {formatMoney(fxImpact, currency, { signed: true, compact: Math.abs(fxImpact) >= 10000 })}
-        </span>
-      </Badge>
+      {showRatesBadge && (
+        <Badge tone="fx">
+          <span title="Change caused by USD / EUR / UAH exchange-rate movements">
+            Rates:
+          </span>
+          <span className={cn('font-semibold', privacyBlur && 'privacy-blur')}>
+            {formatMoney(fxImpact, currency, {
+              signed: true,
+              compact: Math.abs(fxImpact) >= 10000,
+            })}
+          </span>
+        </Badge>
+      )}
     </div>
   );
 }

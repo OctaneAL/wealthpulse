@@ -222,10 +222,10 @@ export function MilestonesPage() {
             </div>
             <div>
               <div className="font-semibold text-[var(--text-primary)]">
-                Live Trailing Real Savings Velocity (FX-Stripped)
+                Average Monthly Savings Pace
               </div>
               <div className="text-[11px] text-[var(--text-muted)]">
-                Used automatically to project ETAs and deadline pace across every active target below
+                Based on your real account growth (ignoring temporary currency-rate swings)
               </div>
             </div>
           </div>

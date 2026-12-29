@@ -769,9 +769,9 @@ export function OverviewPage() {
                           <MoneyValue amount={snapVal.netWorth} currency={baseCurrency} />
                         </div>
                       </div>
-                      <Badge tone={usedFallback ? 'amber' : 'fx'}>
-                        {usedFallback ? 'Fallback FX' : 'Stored FX'}
-                      </Badge>
+                      {usedFallback && (
+                        <Badge tone="amber">Estimated Rates</Badge>
+                      )}
                     </div>
 
                     {prevSnap && snapAttribution && (
@@ -834,14 +834,14 @@ export function OverviewPage() {
                     </div>
                   </div>
 
-                  {/* Stored FX Rates */}
+                  {/* Exchange Rates */}
                   <div className="text-[11px] text-[var(--text-muted)] flex flex-wrap gap-3 px-1 tabular-nums">
-                    <span>USD/PLN: {rates.PLN.toFixed(4)}</span>
-                    <span>USD/EUR: {rates.EUR.toFixed(4)}</span>
-                    <span>USD/UAH: {rates.UAH.toFixed(2)}</span>
+                    <span>1 USD = {rates.PLN.toFixed(4)} PLN</span>
+                    <span>{rates.EUR.toFixed(4)} EUR</span>
+                    <span>{rates.UAH.toFixed(2)} UAH</span>
                   </div>
 
-                  {/* Account Breakdown with Per-Account Real & FX Deltas */}
+                  {/* Account Breakdown with Per-Account Deltas */}
                   <div className="space-y-1.5">
                     <div className="flex items-center justify-between text-xs">
                       <span className="font-medium text-[var(--text-secondary)]">
@@ -849,7 +849,7 @@ export function OverviewPage() {
                       </span>
                       {prevSnap && (
                         <span className="text-[11px] text-[var(--text-muted)] tabular-nums">
-                          Deltas vs {prevSnap.date}
+                          Changes vs {prevSnap.date}
                         </span>
                       )}
                     </div>
@@ -866,10 +866,12 @@ export function OverviewPage() {
                             fx.rates
                           );
                           const accDelta = perAccountById.get(acc.id);
-                          const hasDelta =
+                          const hasRealDelta =
+                            accDelta && Math.abs(accDelta.realGrowthBase) >= 1;
+                          const hasRateDelta =
                             accDelta &&
-                            (Math.abs(accDelta.realGrowthBase) > 0.01 ||
-                              Math.abs(accDelta.fxImpactBase) > 0.01);
+                            acc.currency !== baseCurrency &&
+                            Math.abs(accDelta.fxImpactBase) >= 1;
 
                           return (
                             <div
@@ -896,9 +898,9 @@ export function OverviewPage() {
                                 </div>
                               </div>
 
-                              {hasDelta && accDelta && (
+                              {(hasRealDelta || hasRateDelta) && accDelta && (
                                 <div className="flex flex-wrap items-center justify-end gap-2 text-[10px] font-mono-num pt-0.5">
-                                  {Math.abs(accDelta.realGrowthBase) > 0.01 && (
+                                  {hasRealDelta && (
                                     <span className="px-1.5 py-0.5 rounded bg-emerald-500/12 text-[#10b981]">
                                       Real{' '}
                                       <MoneyValue
@@ -909,9 +911,9 @@ export function OverviewPage() {
                                       />
                                     </span>
                                   )}
-                                  {Math.abs(accDelta.fxImpactBase) > 0.01 && (
+                                  {hasRateDelta && (
                                     <span className="px-1.5 py-0.5 rounded bg-cyan-500/12 text-[#22d3ee]">
-                                      FX{' '}
+                                      Rates{' '}
                                       <MoneyValue
                                         amount={accDelta.fxImpactBase}
                                         currency={baseCurrency}

@@ -90,7 +90,7 @@ export function WealthSpendingBridgeCard({
           <Badge tone="neutral">4-Way Bridge</Badge>
           {bridge.available && (
             <span className="text-xs text-[var(--text-secondary)] tabular-nums">
-              Real NW Growth:{' '}
+              Real Wealth Growth:{' '}
               <strong
                 className={cn(
                   'font-mono-num',
@@ -106,14 +106,7 @@ export function WealthSpendingBridgeCard({
                 />
               </strong>{' '}
               <span className="text-[11px] text-[var(--text-muted)]">
-                ({bridge.startSnapshotDate} → {bridge.endSnapshotDate} · FX:{' '}
-                <MoneyValue
-                  amount={bridge.fxImpactBase}
-                  currency={baseCurrency}
-                  signed
-                  compact
-                />
-                )
+                ({bridge.startSnapshotDate} → {bridge.endSnapshotDate})
               </span>
             </span>
           )}

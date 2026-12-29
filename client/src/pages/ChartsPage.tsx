@@ -81,14 +81,13 @@ export function ChartsPage() {
 
   const [range, setRange] = useState<TimeRangeKey>('ALL');
   const [zeroBaseline, setZeroBaseline] = useState(false);
-  const [showConstantFx, setShowConstantFx] = useState(true);
   const [showForecast, setShowForecast] = useState(false);
   const [showMilestoneLine, setShowMilestoneLine] = useState(true);
-  // Default Net Worth Trajectory to Net Worth only so min(liquid) never crushes Y-axis zoom
+  // Show Net Worth, Liquid, and Investments all enabled by default
   const [visibleSeries, setVisibleSeries] = useState({
     netWorth: true,
-    liquid: false,
-    investment: false,
+    liquid: true,
+    investment: true,
     blocked: false,
   });
   const [driftDimension, setDriftDimension] = useState<DriftDimension>('pillar');
@@ -110,7 +109,6 @@ export function ChartsPage() {
   const sortedSnapshots = useMemo(() => sortSnapshotsAsc(snapshots), [snapshots]);
   const latestSnapshot = sortedSnapshots[sortedSnapshots.length - 1] ?? null;
 
-  // Global range-scoped attribution summary + per-account decomposition
   const rangeAttribution = useMemo(
     () =>
       computeRangeAttributionSummary(
@@ -148,7 +146,6 @@ export function ChartsPage() {
     [accounts, baseCurrency, fx.rates, range, sortedSnapshots]
   );
 
-  // Extract event timeline chips from historical points with notes
   const timelineEvents = useMemo(
     () =>
       timelineData.filter(
@@ -169,7 +166,6 @@ export function ChartsPage() {
     [highlightedEventDate, timelineData]
   );
 
-  // Next active milestone target converted to baseCurrency
   const nextMilestoneTargetBase = useMemo(() => {
     const active = [...milestones]
       .sort((a, b) => a.sortOrder - b.sortOrder)
@@ -193,13 +189,6 @@ export function ChartsPage() {
     const values: number[] = [];
     for (const pt of timelineData) {
       if (visibleSeries.netWorth && typeof pt.netWorth === 'number') values.push(pt.netWorth);
-      if (
-        visibleSeries.netWorth &&
-        showConstantFx &&
-        typeof pt.constantFxNetWorth === 'number'
-      ) {
-        values.push(pt.constantFxNetWorth);
-      }
       if (visibleSeries.liquid && typeof pt.liquid === 'number') values.push(pt.liquid);
       if (visibleSeries.investment && typeof pt.investment === 'number') {
         values.push(pt.investment);
@@ -235,7 +224,6 @@ export function ChartsPage() {
     return [low, high];
   }, [
     nextMilestoneTargetBase,
-    showConstantFx,
     showForecast,
     showMilestoneLine,
     timelineData,
@@ -265,7 +253,6 @@ export function ChartsPage() {
     [accounts, baseCurrency, fx.rates, latestSnapshot]
   );
 
-  // Per-account waterfall rows with meaningful movement over the selected range
   const waterfallAccounts = useMemo(
     () =>
       rangeAttribution.perAccount
@@ -277,6 +264,13 @@ export function ChartsPage() {
         )
         .slice(0, 10),
     [rangeAttribution.perAccount]
+  );
+
+  const hasAnyExchangeRateImpact = useMemo(
+    () =>
+      Math.abs(rangeAttribution.cumulativeFxImpact) >= 1 ||
+      waterfallAccounts.some((a) => Math.abs(a.fxImpactBase) >= 1),
+    [rangeAttribution.cumulativeFxImpact, waterfallAccounts]
   );
 
   const toggleSeries = (key: keyof typeof visibleSeries) => {
@@ -300,11 +294,11 @@ export function ChartsPage() {
         <div>
           <h1 className="text-xl font-semibold tracking-tight">Wealth Analytics</h1>
           <p className="text-xs text-[var(--text-secondary)] mt-0.5">
-            Proportional UTC-noon timelines, FX vs Real Savings attribution, and allocation drift
+            Portfolio growth · Allocation &amp; currency history · Account breakdown
           </p>
         </div>
         <Card className="p-10 text-center text-xs text-[var(--text-muted)]">
-          Log or import snapshots to unlock historical charts and FX attribution analytics.
+          Log or import snapshots to unlock historical wealth charts.
         </Card>
       </div>
     );
@@ -319,7 +313,7 @@ export function ChartsPage() {
         <div>
           <h1 className="text-xl font-semibold tracking-tight">Wealth Analytics</h1>
           <p className="text-xs text-[var(--text-secondary)] mt-0.5">
-            Global range attribution · Constant-FX trajectory · Allocation drift &amp; per-account drivers
+            Portfolio growth · Allocation &amp; currency history · Account breakdown
           </p>
         </div>
 
@@ -343,11 +337,11 @@ export function ChartsPage() {
         </div>
       </div>
 
-      {/* Range Attribution KPI Strip */}
+      {/* Period Summary KPI Strip */}
       <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-3.5">
         <Card className="p-4 space-y-1.5">
           <div className="flex items-center justify-between gap-2 text-xs text-[var(--text-secondary)]">
-            <span>Net Worth Delta ({range})</span>
+            <span>Net Worth Change ({range})</span>
             {rangeAttribution.totalDeltaPct !== null && !privacyBlur && (
               <Badge
                 tone={
@@ -384,8 +378,7 @@ export function ChartsPage() {
 
         <Card className="p-4 space-y-1.5">
           <div className="flex items-center justify-between gap-2 text-xs text-[var(--text-secondary)]">
-            <span>Cumulative Real Growth</span>
-            <Badge tone="positive">FX-Stripped</Badge>
+            <span>Real Savings &amp; Gains</span>
           </div>
           <div
             className={cn(
@@ -404,16 +397,22 @@ export function ChartsPage() {
             />
           </div>
           <div className="text-[11px] text-[var(--text-muted)]">
-            Pure native deposits, cashflow &amp; market gains
+            Money you actually saved or earned
           </div>
         </Card>
 
         <Card className="p-4 space-y-1.5">
           <div className="flex items-center justify-between gap-2 text-xs text-[var(--text-secondary)]">
-            <span>Cumulative FX Impact</span>
-            <Badge tone="fx">Currency</Badge>
+            <span>Exchange Rate Effect</span>
           </div>
-          <div className="text-lg font-bold font-mono-num tracking-tight text-[#22d3ee]">
+          <div
+            className={cn(
+              'text-lg font-bold font-mono-num tracking-tight',
+              Math.abs(rangeAttribution.cumulativeFxImpact) < 1
+                ? 'text-[var(--text-secondary)]'
+                : 'text-[#22d3ee]'
+            )}
+          >
             <MoneyValue
               amount={rangeAttribution.cumulativeFxImpact}
               currency={baseCurrency}
@@ -421,16 +420,13 @@ export function ChartsPage() {
             />
           </div>
           <div className="text-[11px] text-[var(--text-muted)]">
-            Exchange-rate tailwind / headwind in {baseCurrency}
+            From USD / EUR / UAH rate moves
           </div>
         </Card>
 
         <Card className="p-4 space-y-1.5">
           <div className="flex items-center justify-between gap-2 text-xs text-[var(--text-secondary)]">
-            <span>Monthly Real Velocity</span>
-            <span className="text-[11px] text-[var(--text-muted)] font-mono-num">
-              / 30.4d
-            </span>
+            <span>Monthly Savings Pace</span>
           </div>
           <div
             className={cn(
@@ -450,12 +446,12 @@ export function ChartsPage() {
             <span className="text-xs font-normal text-[var(--text-muted)]">/mo</span>
           </div>
           <div className="text-[11px] text-[var(--text-muted)]">
-            Time-weighted real wealth pace over {range}
+            Average real monthly gain over {range}
           </div>
         </Card>
       </div>
 
-      {/* 1. Net Worth Trajectory (with Constant-FX Net Worth comparison line) */}
+      {/* 1. Net Worth Trajectory */}
       <Card className="p-5 space-y-4">
         <div className="flex flex-wrap items-center justify-between gap-3">
           <div className="flex flex-wrap items-center gap-2">
@@ -487,12 +483,6 @@ export function ChartsPage() {
           </div>
 
           <div className="flex flex-wrap items-center gap-4">
-            <Switch
-              id="toggle-constant-fx"
-              checked={showConstantFx}
-              onCheckedChange={setShowConstantFx}
-              label="Constant-FX Line"
-            />
             <Switch
               id="toggle-zero-baseline"
               checked={zeroBaseline}
@@ -572,15 +562,8 @@ export function ChartsPage() {
                 content={({ active, payload }) => {
                   if (!active || !payload || payload.length === 0) return null;
                   const pt = payload[0].payload as TimelineChartPoint;
-                  const fxGap =
-                    !pt.isForecast &&
-                    typeof pt.netWorth === 'number' &&
-                    typeof pt.constantFxNetWorth === 'number'
-                      ? Number((pt.netWorth - pt.constantFxNetWorth).toFixed(2))
-                      : null;
-
                   return (
-                    <div className="wp-card p-3 text-xs space-y-1.5 shadow-xl min-w-[215px]">
+                    <div className="wp-card p-3 text-xs space-y-1.5 shadow-xl min-w-[195px]">
                       <div className="flex items-center justify-between gap-3 pb-1 border-b border-[var(--border-subtle)]">
                         <span className="font-semibold">{formatDisplayDate(pt.date)}</span>
                         {pt.isForecast && <Badge tone="fx">Forecast</Badge>}
@@ -590,30 +573,6 @@ export function ChartsPage() {
                           <span className="text-[var(--text-secondary)]">Net Worth</span>
                           <span className="font-mono-num font-semibold text-[#10b981]">
                             <MoneyValue amount={pt.netWorth} currency={baseCurrency} />
-                          </span>
-                        </div>
-                      )}
-                      {!pt.isForecast &&
-                        visibleSeries.netWorth &&
-                        showConstantFx &&
-                        pt.constantFxNetWorth !== undefined && (
-                          <div className="flex items-center justify-between gap-4">
-                            <span className="text-[var(--text-secondary)]">
-                              Constant-FX NW
-                            </span>
-                            <span className="font-mono-num text-[#a78bfa]">
-                              <MoneyValue
-                                amount={pt.constantFxNetWorth}
-                                currency={baseCurrency}
-                              />
-                            </span>
-                          </div>
-                        )}
-                      {showConstantFx && fxGap !== null && Math.abs(fxGap) > 0.5 && (
-                        <div className="flex items-center justify-between gap-4 text-[11px]">
-                          <span className="text-[var(--text-muted)]">Historical vs Today FX</span>
-                          <span className="font-mono-num text-[#22d3ee]">
-                            <MoneyValue amount={fxGap} currency={baseCurrency} signed />
                           </span>
                         </div>
                       )}
@@ -711,20 +670,6 @@ export function ChartsPage() {
                   stroke="#fbbf24"
                   strokeWidth={1.75}
                   fill="url(#invGrad)"
-                  dot={false}
-                  connectNulls={false}
-                  isAnimationActive={false}
-                />
-              )}
-
-              {visibleSeries.netWorth && showConstantFx && (
-                <Area
-                  type="monotone"
-                  dataKey="constantFxNetWorth"
-                  stroke="#a78bfa"
-                  strokeWidth={1.75}
-                  strokeDasharray="4 3"
-                  fill="none"
                   dot={false}
                   connectNulls={false}
                   isAnimationActive={false}
@@ -847,7 +792,7 @@ export function ChartsPage() {
         )}
       </Card>
 
-      {/* 2. Stacked Pillar & Currency Allocation Drift Over Time */}
+      {/* 2. Stacked Pillar & Currency Allocation History */}
       <Card className="p-5 space-y-4">
         <div className="flex flex-wrap items-center justify-between gap-3">
           <div>
@@ -859,12 +804,12 @@ export function ChartsPage() {
               )}
               <span>
                 {driftDimension === 'pillar'
-                  ? 'Pillar Allocation Drift Over Time'
-                  : 'Currency Exposure Drift Over Time'}
+                  ? 'Pillar Allocation Over Time'
+                  : 'Currency Mix Over Time'}
               </span>
             </h2>
             <p className="text-xs text-[var(--text-secondary)] mt-0.5">
-              How your {driftDimension === 'pillar' ? 'Liquid, Investment & Blocked pillars' : 'PLN, USD, EUR & UAH exposure'} shifted across {range}
+              How your {driftDimension === 'pillar' ? 'Liquid, Investment & Blocked balance mix' : 'PLN, USD, EUR & UAH mix'} evolved across {range}
             </p>
           </div>
 
@@ -1069,16 +1014,16 @@ export function ChartsPage() {
         )}
       </Card>
 
-      {/* 3. Monthly Net Worth Velocity (Scoped to selected range) */}
+      {/* 3. Monthly Wealth Changes */}
       <Card className="p-5 space-y-4">
         <div className="flex flex-wrap items-center justify-between gap-2">
           <div>
             <h2 className="text-sm font-semibold flex items-center gap-2">
               <TrendingUp className="w-4 h-4 text-[var(--accent-primary)]" />
-              <span>Monthly Net Worth Velocity ({range})</span>
+              <span>Monthly Net Worth Growth ({range})</span>
             </h2>
             <p className="text-xs text-[var(--text-secondary)] mt-0.5">
-              Time-weighted monthly Real Savings vs FX Impact with FX-stripped 3-month rolling average
+              Monthly savings &amp; gains alongside 3-month rolling average
             </p>
           </div>
 
@@ -1087,20 +1032,22 @@ export function ChartsPage() {
               <span className="w-2.5 h-2.5 rounded-xs bg-[#10b981]" />
               Real Savings
             </span>
-            <span className="inline-flex items-center gap-1.5">
-              <span className="w-2.5 h-2.5 rounded-xs bg-[#22d3ee]" />
-              FX Impact
-            </span>
+            {hasAnyExchangeRateImpact && (
+              <span className="inline-flex items-center gap-1.5">
+                <span className="w-2.5 h-2.5 rounded-xs bg-[#22d3ee]" />
+                Exchange Rates
+              </span>
+            )}
             <span className="inline-flex items-center gap-1.5">
               <span className="w-3 h-0.5 bg-[#fbbf24]" />
-              3M Real Avg
+              3M Average
             </span>
           </div>
         </div>
 
         {monthlyVelocity.length === 0 ? (
           <div className="py-10 text-center text-xs text-[var(--text-muted)]">
-            Log at least two snapshots to compute monthly net worth velocity.
+            Log at least two snapshots to view monthly wealth growth.
           </div>
         ) : (
           <div className="h-[290px] w-full">
@@ -1136,10 +1083,9 @@ export function ChartsPage() {
                         <div className="flex items-center justify-between gap-2 pb-1 border-b border-[var(--border-subtle)]">
                           <span className="font-semibold">{row.monthLabel}</span>
                           {row.isPartialMonth && <Badge tone="amber">In Progress</Badge>}
-                          {row.isInterpolated && <Badge tone="neutral">Time-Split</Badge>}
                         </div>
                         <div className="flex justify-between gap-4">
-                          <span className="text-[var(--text-secondary)]">Total Delta</span>
+                          <span className="text-[var(--text-secondary)]">Total Change</span>
                           <span className="font-mono-num font-semibold">
                             <MoneyValue amount={row.totalDelta} currency={baseCurrency} signed />
                           </span>
@@ -1150,14 +1096,16 @@ export function ChartsPage() {
                             <MoneyValue amount={row.realGrowth} currency={baseCurrency} signed />
                           </span>
                         </div>
-                        <div className="flex justify-between gap-4">
-                          <span className="text-[var(--text-secondary)]">FX Impact</span>
-                          <span className="font-mono-num text-[#22d3ee]">
-                            <MoneyValue amount={row.fxImpact} currency={baseCurrency} signed />
-                          </span>
-                        </div>
+                        {Math.abs(row.fxImpact) >= 1 && (
+                          <div className="flex justify-between gap-4">
+                            <span className="text-[var(--text-secondary)]">Exchange Rates</span>
+                            <span className="font-mono-num text-[#22d3ee]">
+                              <MoneyValue amount={row.fxImpact} currency={baseCurrency} signed />
+                            </span>
+                          </div>
+                        )}
                         <div className="flex justify-between gap-4 pt-1 border-t border-[var(--border-subtle)]">
-                          <span className="text-[var(--text-secondary)]">3M Real Avg</span>
+                          <span className="text-[var(--text-secondary)]">3M Average</span>
                           <span className="font-mono-num text-[#fbbf24]">
                             <MoneyValue amount={row.rolling3mAvg} currency={baseCurrency} signed />
                           </span>
@@ -1196,16 +1144,16 @@ export function ChartsPage() {
         )}
       </Card>
 
-      {/* 4. Per-Account Growth & FX Attribution Waterfall */}
+      {/* 4. Account Growth Breakdown */}
       <Card className="p-5 space-y-4">
         <div className="flex flex-wrap items-center justify-between gap-3">
           <div>
             <h2 className="text-sm font-semibold flex items-center gap-2">
               <Sparkles className="w-4 h-4 text-[var(--accent-primary)]" />
-              <span>Per-Account Growth &amp; FX Attribution ({range})</span>
+              <span>Account Growth Breakdown ({range})</span>
             </h2>
             <p className="text-xs text-[var(--text-secondary)] mt-0.5">
-              Which accounts drove your Net Worth change — split into Real Growth vs. FX Impact
+              How much each account contributed to your wealth change
             </p>
           </div>
 
@@ -1214,16 +1162,18 @@ export function ChartsPage() {
               <span className="w-2.5 h-2.5 rounded-xs bg-[#10b981]" />
               Real Growth
             </span>
-            <span className="inline-flex items-center gap-1.5">
-              <span className="w-2.5 h-2.5 rounded-xs bg-[#22d3ee]" />
-              FX Impact
-            </span>
+            {hasAnyExchangeRateImpact && (
+              <span className="inline-flex items-center gap-1.5">
+                <span className="w-2.5 h-2.5 rounded-xs bg-[#22d3ee]" />
+                Exchange Rates
+              </span>
+            )}
           </div>
         </div>
 
         {sortedSnapshots.length < 2 || waterfallAccounts.length === 0 ? (
           <div className="py-8 text-center text-xs text-[var(--text-muted)]">
-            Log at least two snapshots with balance or FX movement in this range to view per-account attribution.
+            Log at least two snapshots with balance changes in this range to view account breakdown.
           </div>
         ) : (
           <div className="grid grid-cols-1 lg:grid-cols-5 gap-5 items-start">
@@ -1267,7 +1217,7 @@ export function ChartsPage() {
                       if (!active || !payload || payload.length === 0) return null;
                       const acc = payload[0].payload as RangeAccountAttributionItem;
                       return (
-                        <div className="wp-card p-3 text-xs shadow-xl space-y-1.5 min-w-[225px]">
+                        <div className="wp-card p-3 text-xs shadow-xl space-y-1.5 min-w-[215px]">
                           <div className="flex items-center justify-between gap-2 pb-1 border-b border-[var(--border-subtle)]">
                             <span className="inline-flex items-center gap-1.5 font-semibold">
                               <span
@@ -1281,7 +1231,7 @@ export function ChartsPage() {
                             </span>
                           </div>
                           <div className="flex justify-between gap-4">
-                            <span className="text-[var(--text-secondary)]">Total Delta</span>
+                            <span className="text-[var(--text-secondary)]">Total Change</span>
                             <span className="font-mono-num font-semibold">
                               <MoneyValue
                                 amount={acc.totalDeltaBase}
@@ -1300,16 +1250,18 @@ export function ChartsPage() {
                               />
                             </span>
                           </div>
-                          <div className="flex justify-between gap-4">
-                            <span className="text-[var(--text-secondary)]">FX Impact</span>
-                            <span className="font-mono-num text-[#22d3ee]">
-                              <MoneyValue
-                                amount={acc.fxImpactBase}
-                                currency={baseCurrency}
-                                signed
-                              />
-                            </span>
-                          </div>
+                          {Math.abs(acc.fxImpactBase) >= 1 && (
+                            <div className="flex justify-between gap-4">
+                              <span className="text-[var(--text-secondary)]">Exchange Rates</span>
+                              <span className="font-mono-num text-[#22d3ee]">
+                                <MoneyValue
+                                  amount={acc.fxImpactBase}
+                                  currency={baseCurrency}
+                                  signed
+                                />
+                              </span>
+                            </div>
+                          )}
                           <div className="flex justify-between gap-4 pt-1 border-t border-[var(--border-subtle)] text-[11px]">
                             <span className="text-[var(--text-muted)]">Current Balance</span>
                             <span className="font-mono-num text-[var(--text-secondary)]">
@@ -1381,18 +1333,20 @@ export function ChartsPage() {
                       <MoneyValue amount={acc.endBalanceNative} currency={acc.currency} />
                     </span>
                     <div className="flex items-center gap-2.5">
-                      <span className="text-[#10b981]">
-                        Real:{' '}
-                        <MoneyValue
-                          amount={acc.realGrowthBase}
-                          currency={baseCurrency}
-                          signed
-                          compact
-                        />
-                      </span>
-                      {Math.abs(acc.fxImpactBase) > 0.01 && (
+                      {Math.abs(acc.realGrowthBase) >= 1 && (
+                        <span className="text-[#10b981]">
+                          Real:{' '}
+                          <MoneyValue
+                            amount={acc.realGrowthBase}
+                            currency={baseCurrency}
+                            signed
+                            compact
+                          />
+                        </span>
+                      )}
+                      {Math.abs(acc.fxImpactBase) >= 1 && (
                         <span className="text-[#22d3ee]">
-                          FX:{' '}
+                          Rates:{' '}
                           <MoneyValue
                             amount={acc.fxImpactBase}
                             currency={baseCurrency}

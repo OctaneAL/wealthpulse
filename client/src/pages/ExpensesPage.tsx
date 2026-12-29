@@ -47,7 +47,6 @@ import {
   isPaymentGatewayName,
   isTransactionNeedsReview,
   resolveEarlierPurchaseDate,
-  type ExpenseTimelineGranularity,
   type ExpenseTimelineMode,
   type MerchantTriageGroup,
 } from '@shared/pko';
@@ -147,8 +146,6 @@ export function ExpensesPage() {
   const [selectedMonthKey, setSelectedMonthKey] = useState<string | null>(null);
   const [selectedQuarterKey, setSelectedQuarterKey] = useState<string | null>(null);
   const [selectedYearKey, setSelectedYearKey] = useState<string | null>(null);
-  const [chartGranularity, setChartGranularity] =
-    useState<ExpenseTimelineGranularity>('month');
   const [customFrom, setCustomFrom] = useState<string | null>(null);
   const [customTo, setCustomTo] = useState<string | null>(todayWarsaw);
   const [displayInBase, setDisplayInBase] = useState(false);
@@ -307,9 +304,6 @@ export function ExpensesPage() {
     setTimelineMode(nextMode);
     setSelectedDateFilter(null);
     setFocusMonthOverride(null);
-    if (nextMode === 'month' || nextMode === 'quarter' || nextMode === 'year') {
-      setChartGranularity(nextMode);
-    }
   };
 
   const periodTransactions = useMemo(
@@ -1597,7 +1591,7 @@ export function ExpensesPage() {
         </Card>
       </div>
 
-      {/* 3.5 Advanced Spending Intelligence: Burn Curve, Daily Spend Calendar Heatmap & Cashflow/Category Stacked Trend */}
+      {/* 3.5 Advanced Spending Intelligence: Burn Curve, Daily Spend Calendar Heatmap & Category Stacked Monthly Trend */}
       {(loadingTx || loadingData) && transactions.length === 0 ? (
         <div className="space-y-5 animate-pulse">
           <div className="grid grid-cols-1 xl:grid-cols-12 gap-5">
@@ -1640,23 +1634,12 @@ export function ExpensesPage() {
           <CashflowAndStackedCard
             allTransactions={transactions}
             periodTransactions={periodTransactions}
-            dateFrom={periodWindow.dateFrom}
-            dateTo={periodWindow.dateTo}
-            timelineMode={timelineMode}
-            activePeriodKey={periodWindow.activeKey}
-            chartGranularity={chartGranularity}
-            onSelectTimelineBucket={(gran, bucketKey) => {
+            onSelectMonth={(monthKey) => {
               setSelectedDateFilter(null);
               setFocusMonthOverride(null);
-              setChartGranularity(gran);
-              setTimelineMode(gran);
-              if (gran === 'month') setSelectedMonthKey(bucketKey);
-              else if (gran === 'quarter') setSelectedQuarterKey(bucketKey);
-              else setSelectedYearKey(bucketKey);
+              setTimelineMode('month');
+              setSelectedMonthKey(monthKey);
             }}
-            onSelectDayFilter={(date) =>
-              handleSelectCalendarDay(selectedDateFilter === date ? null : date)
-            }
             onSelectCategoryFilter={(cat) =>
               setCategoryFilter((curr) => (curr === cat ? 'ALL' : cat))
             }

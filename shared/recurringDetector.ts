@@ -4,7 +4,7 @@ import {
   isPaymentGatewayName,
   type ExpenseDateBasis,
   type TxDateFields,
-} from './pko';
+} from './pkoRemittance';
 import type { ExpenseCategory, PkoTransaction } from './schemas';
 
 export type RecurringCadence = 'weekly' | 'monthly' | 'quarterly' | 'annual';

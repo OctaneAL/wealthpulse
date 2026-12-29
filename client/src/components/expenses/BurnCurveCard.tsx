@@ -11,7 +11,7 @@ import {
 } from 'recharts';
 import { Flame, TrendingDown, TrendingUp } from 'lucide-react';
 import { formatMoney } from '@shared/fx';
-import type { ExpenseMonthOption } from '@shared/pko';
+import type { ExpenseDateBasis, ExpenseMonthOption } from '@shared/pko';
 import {
   computeMonthlyBurnCurve,
   type BurnLookbackWindow,
@@ -36,6 +36,7 @@ interface BurnCurveCardProps {
   todayStr: string;
   displayCurrency: Currency;
   toDisplayAmount: (pln: number) => number;
+  dateBasis?: ExpenseDateBasis;
 }
 
 export function BurnCurveCard({
@@ -47,6 +48,7 @@ export function BurnCurveCard({
   todayStr,
   displayCurrency,
   toDisplayAmount,
+  dateBasis = 'purchase',
 }: BurnCurveCardProps) {
   const { privacyBlur } = useWealth();
   const [lookbackWindow, setLookbackWindow] = useState<BurnLookbackWindow>(6);
@@ -57,9 +59,10 @@ export function BurnCurveCard({
         allTransactions,
         targetMonthKey,
         todayStr,
-        lookbackWindow
+        lookbackWindow,
+        { dateBasis }
       ),
-    [allTransactions, lookbackWindow, targetMonthKey, todayStr]
+    [allTransactions, dateBasis, lookbackWindow, targetMonthKey, todayStr]
   );
 
   const chartData = useMemo(

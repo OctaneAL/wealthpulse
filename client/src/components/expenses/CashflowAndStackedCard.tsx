@@ -10,7 +10,11 @@ import {
 } from 'recharts';
 import { Layers } from 'lucide-react';
 import { formatMoney } from '@shared/fx';
-import { CATEGORY_COLORS, getEffectiveTxDate } from '@shared/pko';
+import {
+  CATEGORY_COLORS,
+  getEffectiveTxDate,
+  type ExpenseDateBasis,
+} from '@shared/pko';
 import { computeCategoryStackedMonthlySeries } from '@shared/spendingIntelligence';
 import type { Currency, ExpenseCategory, PkoTransaction } from '@shared/schemas';
 import { useWealth } from '../../context/WealthContext';
@@ -24,6 +28,7 @@ interface CashflowAndStackedCardProps {
   onSelectCategoryFilter?: (category: ExpenseCategory) => void;
   displayCurrency: Currency;
   toDisplayAmount: (pln: number) => number;
+  dateBasis?: ExpenseDateBasis;
 }
 
 export function CashflowAndStackedCard({
@@ -33,6 +38,7 @@ export function CashflowAndStackedCard({
   onSelectCategoryFilter,
   displayCurrency,
   toDisplayAmount,
+  dateBasis = 'purchase',
 }: CashflowAndStackedCardProps) {
   const { privacyBlur } = useWealth();
   const [hiddenCategories, setHiddenCategories] = useState<Set<ExpenseCategory>>(
@@ -43,14 +49,14 @@ export function CashflowAndStackedCard({
   // otherwise use allTransactions (last 12 non-empty months) so month-over-month category evolution is always visible!
   const stackedSourceTxs = useMemo(() => {
     const distinctPeriodMonths = new Set(
-      periodTransactions.map((t) => getEffectiveTxDate(t).slice(0, 7))
+      periodTransactions.map((t) => getEffectiveTxDate(t, dateBasis).slice(0, 7))
     );
     return distinctPeriodMonths.size >= 2 ? periodTransactions : allTransactions;
-  }, [allTransactions, periodTransactions]);
+  }, [allTransactions, dateBasis, periodTransactions]);
 
   const stackedSeries = useMemo(
-    () => computeCategoryStackedMonthlySeries(stackedSourceTxs),
-    [stackedSourceTxs]
+    () => computeCategoryStackedMonthlySeries(stackedSourceTxs, { dateBasis }),
+    [dateBasis, stackedSourceTxs]
   );
 
   const stackedChartRows = useMemo(() => {

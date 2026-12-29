@@ -49,6 +49,9 @@ interface WealthContextValue {
   fx: FxQuoteResponse;
   pkoStatus: PkoSyncStatusResponse | null;
   pkoTransactions: PkoTransaction[];
+  pkoTransactionsLoaded: boolean;
+  pkoRules: import('@shared/schemas').PkoCategoryRule[];
+  pkoRulesLoaded: boolean;
   privacyBlur: boolean;
   theme: ThemeMode;
   commandPaletteOpen: boolean;
@@ -59,7 +62,10 @@ interface WealthContextValue {
   refreshData: () => Promise<void>;
   refreshPkoStatus: () => Promise<PkoSyncStatusResponse | null>;
   refreshPkoTransactions: () => Promise<PkoTransaction[]>;
+  refreshPkoRules: () => Promise<import('@shared/schemas').PkoCategoryRule[]>;
+  ensurePkoRulesLoaded: () => Promise<import('@shared/schemas').PkoCategoryRule[]>;
   setPkoTransactions: React.Dispatch<React.SetStateAction<PkoTransaction[]>>;
+  setPkoRules: React.Dispatch<React.SetStateAction<import('@shared/schemas').PkoCategoryRule[]>>;
 
   setBaseCurrency: (currency: Currency) => Promise<void>;
   cycleBaseCurrency: () => Promise<void>;
@@ -112,6 +118,9 @@ export function WealthProvider({ children }: { children: React.ReactNode }) {
   });
   const [pkoStatus, setPkoStatus] = useState<PkoSyncStatusResponse | null>(null);
   const [pkoTransactions, setPkoTransactions] = useState<PkoTransaction[]>([]);
+  const [pkoTransactionsLoaded, setPkoTransactionsLoaded] = useState(false);
+  const [pkoRules, setPkoRules] = useState<import('@shared/schemas').PkoCategoryRule[]>([]);
+  const [pkoRulesLoaded, setPkoRulesLoaded] = useState(false);
 
   const [privacyBlur, setPrivacyBlur] = useState<boolean>(() => {
     try {
@@ -166,11 +175,28 @@ export function WealthProvider({ children }: { children: React.ReactNode }) {
     try {
       const txs = await api.getPkoTransactions();
       setPkoTransactions(txs);
+      setPkoTransactionsLoaded(true);
       return txs;
     } catch {
       return [];
     }
   }, []);
+
+  const refreshPkoRules = useCallback(async () => {
+    try {
+      const rules = await api.getPkoRules();
+      setPkoRules(rules);
+      setPkoRulesLoaded(true);
+      return rules;
+    } catch {
+      return [];
+    }
+  }, []);
+
+  const ensurePkoRulesLoaded = useCallback(async () => {
+    if (pkoRulesLoaded) return pkoRules;
+    return refreshPkoRules();
+  }, [pkoRules, pkoRulesLoaded, refreshPkoRules]);
 
   const refreshData = useCallback(async () => {
     setLoadingData(true);
@@ -189,6 +215,7 @@ export function WealthProvider({ children }: { children: React.ReactNode }) {
         setPkoStatus(payload.pkoStatus);
       }
       setPkoTransactions(txs);
+      setPkoTransactionsLoaded(true);
     } finally {
       setLoadingData(false);
     }
@@ -254,6 +281,9 @@ export function WealthProvider({ children }: { children: React.ReactNode }) {
     setDebts([]);
     setMilestones([]);
     setPkoTransactions([]);
+    setPkoTransactionsLoaded(false);
+    setPkoRules([]);
+    setPkoRulesLoaded(false);
   }, []);
 
   const baseCurrency: Currency = settings?.baseCurrency ?? 'PLN';
@@ -503,6 +533,9 @@ export function WealthProvider({ children }: { children: React.ReactNode }) {
       fx,
       pkoStatus,
       pkoTransactions,
+      pkoTransactionsLoaded,
+      pkoRules,
+      pkoRulesLoaded,
       privacyBlur,
       theme,
       commandPaletteOpen,
@@ -512,7 +545,10 @@ export function WealthProvider({ children }: { children: React.ReactNode }) {
       refreshData,
       refreshPkoStatus,
       refreshPkoTransactions,
+      refreshPkoRules,
+      ensurePkoRulesLoaded,
       setPkoTransactions,
+      setPkoRules,
       setBaseCurrency,
       cycleBaseCurrency,
       togglePrivacyBlur,
@@ -549,6 +585,9 @@ export function WealthProvider({ children }: { children: React.ReactNode }) {
       fx,
       pkoStatus,
       pkoTransactions,
+      pkoTransactionsLoaded,
+      pkoRules,
+      pkoRulesLoaded,
       privacyBlur,
       theme,
       commandPaletteOpen,
@@ -558,6 +597,8 @@ export function WealthProvider({ children }: { children: React.ReactNode }) {
       refreshData,
       refreshPkoStatus,
       refreshPkoTransactions,
+      refreshPkoRules,
+      ensurePkoRulesLoaded,
       setBaseCurrency,
       cycleBaseCurrency,
       togglePrivacyBlur,

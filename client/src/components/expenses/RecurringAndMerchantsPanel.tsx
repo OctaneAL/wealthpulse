@@ -1,8 +1,11 @@
 import React, { useMemo } from 'react';
 import { CalendarClock, Repeat, Store } from 'lucide-react';
 import { formatDisplayDate } from '@shared/dates';
-import { CATEGORY_COLORS } from '@shared/pko';
-import { analyzeRecurringAndMerchants } from '@shared/recurringDetector';
+import { CATEGORY_COLORS, type ExpenseDateBasis } from '@shared/pko';
+import {
+  analyzeRecurringAndMerchants,
+  type RecurringIntelligenceResult,
+} from '@shared/recurringDetector';
 import type { Currency, PkoTransaction } from '@shared/schemas';
 import { cn } from '../../lib/utils';
 import { Badge, Card, MoneyValue } from '../ui/primitives';
@@ -15,6 +18,8 @@ interface RecurringAndMerchantsPanelProps {
   toDisplayAmount: (pln: number) => number;
   activeSearchQuery: string;
   onFilterByMerchant: (merchantName: string) => void;
+  dateBasis?: ExpenseDateBasis;
+  precomputedIntelligence?: RecurringIntelligenceResult;
 }
 
 export function RecurringAndMerchantsPanel({
@@ -25,10 +30,22 @@ export function RecurringAndMerchantsPanel({
   toDisplayAmount,
   activeSearchQuery,
   onFilterByMerchant,
+  dateBasis = 'purchase',
+  precomputedIntelligence,
 }: RecurringAndMerchantsPanelProps) {
   const intelligence = useMemo(
-    () => analyzeRecurringAndMerchants(allTransactions, periodTransactions, todayStr),
-    [allTransactions, periodTransactions, todayStr]
+    () =>
+      precomputedIntelligence ??
+      analyzeRecurringAndMerchants(allTransactions, periodTransactions, todayStr, {
+        dateBasis,
+      }),
+    [
+      allTransactions,
+      dateBasis,
+      periodTransactions,
+      precomputedIntelligence,
+      todayStr,
+    ]
   );
 
   const { recurringItems, fixedVsDiscretionary, topMerchants } = intelligence;

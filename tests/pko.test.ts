@@ -32,7 +32,7 @@ import {
 } from '../server/src/pko/syncService';
 
 describe('PKO PSD2 Normalizer, Polish Cleaner, Offset Netting & Rule Precedence', () => {
-  it('generates distinct deterministic txIds for two identical same-day coffees and skips PDNG holds', () => {
+  it('generates distinct deterministic txIds for identical same-day coffees, normalizes PDNG/HOLD holds as pko_pdng_*, and skips CNCL/RJCT', () => {
     const coffeeRaw: EnableBankingRawTransaction = {
       status: 'BOOK',
       booking_date: '2026-12-12',
@@ -45,24 +45,36 @@ describe('PKO PSD2 Normalizer, Polish Cleaner, Offset Netting & Rule Precedence'
 
     const pendingHold: EnableBankingRawTransaction = {
       status: 'PDNG',
-      booking_date: '2026-12-12',
+      transaction_date: '2026-12-12',
       credit_debit_indicator: 'DBIT',
       transaction_amount: { amount: '99.00', currency: 'PLN' },
       remittance_information: ['Pending card hold'],
     };
 
+    const cancelledTx: EnableBankingRawTransaction = {
+      status: 'CNCL',
+      booking_date: '2026-12-12',
+      credit_debit_indicator: 'DBIT',
+      transaction_amount: { amount: '50.00', currency: 'PLN' },
+      remittance_information: ['Cancelled hold'],
+    };
+
     const batch1 = normalizeEnableBankingTransactions([
       coffeeRaw,
       pendingHold,
+      cancelledTx,
       { ...coffeeRaw },
     ]);
 
-    expect(batch1).toHaveLength(2); // PDNG skipped
+    expect(batch1).toHaveLength(3); // 2 BOOK + 1 PDNG (CNCL skipped)
     expect(batch1[0].id).toMatch(/^pko_hash_[0-9a-f]{24}$/);
     expect(batch1[1].id).toMatch(/^pko_hash_[0-9a-f]{24}$/);
     expect(batch1[0].id).not.toBe(batch1[1].id);
     expect(batch1[0].signedAmount).toBe(-18.5);
     expect(batch1[0].amount).toBe(18.5);
+    expect(batch1[2].id).toMatch(/^pko_pdng_hash_[0-9a-f]{24}$/);
+    expect(batch1[2].isPending).toBe(true);
+    expect(batch1[2].bookingDate).toBe('2026-12-12');
 
     // Re-running with an unrelated grocery transaction in between keeps exact same deterministic IDs
     const batch2 = normalizeEnableBankingTransactions([

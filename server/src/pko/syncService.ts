@@ -1,8 +1,9 @@
 import crypto from 'node:crypto';
 import cron, { type ScheduledTask } from 'node-cron';
-import { asc, count, desc, eq, gte, inArray, lte, and } from 'drizzle-orm';
+import { asc, count, desc, eq, gte, inArray, like, lte, and } from 'drizzle-orm';
 import {
   addDaysToDateString,
+  diffCalendarDays,
   getTodayInTimeZone,
   normalizeToDateString,
 } from '../../../shared/dates';
@@ -11,6 +12,7 @@ import {
   extractPkoExecutionDateFromRemittance,
   isPaymentGatewayName,
   matchUserCategoryRule,
+  PENDING_PKO_ID_PREFIX,
   resolveRuleApplicationForIndicator,
 } from '../../../shared/pko';
 import type {
@@ -61,6 +63,7 @@ export interface NormalizedPkoTransaction {
   rawRemittance: string;
   counterpartyAccount: string | null;
   balanceAfter: number | null;
+  isPending?: boolean;
 }
 
 function sanitizeReferenceId(rawRef: string): string {
@@ -87,25 +90,97 @@ export function buildFallbackTransactionHashId(params: {
   return `pko_hash_${hex24}`;
 }
 
+export function buildFallbackPendingTransactionHashId(params: {
+  effectiveDate: string;
+  amount: number;
+  indicator: CreditDebitIndicator;
+  rawRemittance: string;
+  sameDayIndex: number;
+}): string {
+  const amountFixed = params.amount.toFixed(2);
+  const payload = `pdng|${params.effectiveDate}|${amountFixed}|${params.indicator}|${params.rawRemittance}|${params.sameDayIndex}`;
+  const hex24 = crypto.createHash('sha256').update(payload, 'utf8').digest('hex').slice(0, 24);
+  return `${PENDING_PKO_ID_PREFIX}hash_${hex24}`;
+}
+
+function extractRawRemittanceText(raw: EnableBankingRawTransaction): string {
+  const remittanceParts: string[] = [];
+  if (Array.isArray(raw.remittance_information)) {
+    for (const line of raw.remittance_information) {
+      if (typeof line === 'string' && line.trim()) {
+        remittanceParts.push(line.trim());
+      }
+    }
+  } else if (
+    typeof raw.remittance_information === 'string' &&
+    raw.remittance_information.trim()
+  ) {
+    remittanceParts.push(raw.remittance_information.trim());
+  }
+  if (
+    remittanceParts.length === 0 &&
+    typeof raw.additional_information === 'string' &&
+    raw.additional_information.trim()
+  ) {
+    remittanceParts.push(raw.additional_information.trim());
+  }
+  if (
+    remittanceParts.length === 0 &&
+    typeof raw.note === 'string' &&
+    raw.note.trim()
+  ) {
+    remittanceParts.push(raw.note.trim());
+  }
+  if (
+    remittanceParts.length === 0 &&
+    typeof raw.bank_transaction_code?.description === 'string' &&
+    raw.bank_transaction_code.description.trim()
+  ) {
+    remittanceParts.push(raw.bank_transaction_code.description.trim());
+  }
+  return remittanceParts.join(' ').replace(/\s+/g, ' ').trim();
+}
+
 /**
- * Filters raw Enable Banking PSD2 transactions strictly to booked rows (`BOOK` or missing status with `booking_date`),
- * skips `'PDNG'` holds, cleans Polish PKO remittance strings, and assigns deterministic IDs.
+ * Normalizes raw Enable Banking PSD2 transactions:
+ * - Booked rows (`BOOK` or missing status with `booking_date`) receive permanent `pko_*` IDs.
+ * - Live card holds / pending authorizations (`HOLD` / `PDNG`) receive temporary `pko_pdng_*` IDs (`isPending: true`)
+ *   so they appear immediately in `/expenses` and are replaced cleanly when settled into `BOOK`.
+ * - Cancelled / rejected rows (`CNCL`, `RJCT`, `OTHR`) are strictly skipped.
  */
 export function normalizeEnableBankingTransactions(
-  rawList: readonly EnableBankingRawTransaction[]
+  rawList: readonly EnableBankingRawTransaction[],
+  options?: {
+    includePending?: boolean;
+    fallbackDate?: string;
+  }
 ): NormalizedPkoTransaction[] {
+  const includePending = options?.includePending ?? true;
+  const fallbackDate = options?.fallbackDate;
   const normalized: NormalizedPkoTransaction[] = [];
   const signatureCounts = new Map<string, number>();
   const nullBalanceSignatureCounts = new Map<string, number>();
+  const pendingSignatureCounts = new Map<string, number>();
   const usedIds = new Set<string>();
+  const bookedRefSet = new Set<string>();
 
-  for (const raw of rawList) {
+  // Partition so BOOK rows always process before PDNG/HOLD rows (avoiding duplicate holds during settlement transition)
+  const orderedList = [
+    ...rawList.filter((r) => {
+      const st = typeof r.status === 'string' ? r.status.trim().toUpperCase() : '';
+      return st === '' || st === 'BOOK';
+    }),
+    ...rawList.filter((r) => {
+      const st = typeof r.status === 'string' ? r.status.trim().toUpperCase() : '';
+      return st === 'PDNG' || st === 'HOLD';
+    }),
+  ];
+
+  for (const raw of orderedList) {
     const rawStatus = typeof raw.status === 'string' ? raw.status.trim().toUpperCase() : '';
-    if (rawStatus === 'PDNG') continue;
-    if (rawStatus && rawStatus !== 'BOOK') continue;
-
-    const bookingDate = normalizeToDateString(raw.booking_date, 'Europe/Warsaw');
-    if (!bookingDate) continue;
+    const isPending = rawStatus === 'PDNG' || rawStatus === 'HOLD';
+    if (isPending && !includePending) continue;
+    if (!isPending && rawStatus && rawStatus !== 'BOOK') continue;
 
     const rawAmtNum = Number(raw.transaction_amount?.amount);
     if (!Number.isFinite(rawAmtNum) || rawAmtNum === 0) continue;
@@ -120,48 +195,43 @@ export function normalizeEnableBankingTransactions(
     const positiveAmount = Number(Math.abs(rawAmtNum).toFixed(2));
     const signedAmount = indicator === 'DBIT' ? -positiveAmount : positiveAmount;
 
-    const remittanceParts: string[] = [];
-    if (Array.isArray(raw.remittance_information)) {
-      for (const line of raw.remittance_information) {
-        if (typeof line === 'string' && line.trim()) {
-          remittanceParts.push(line.trim());
-        }
-      }
-    } else if (
-      typeof raw.remittance_information === 'string' &&
-      raw.remittance_information.trim()
-    ) {
-      remittanceParts.push(raw.remittance_information.trim());
-    }
-    if (
-      remittanceParts.length === 0 &&
-      typeof raw.additional_information === 'string' &&
-      raw.additional_information.trim()
-    ) {
-      remittanceParts.push(raw.additional_information.trim());
-    }
-    if (
-      remittanceParts.length === 0 &&
-      typeof raw.bank_transaction_code?.description === 'string' &&
-      raw.bank_transaction_code.description.trim()
-    ) {
-      remittanceParts.push(raw.bank_transaction_code.description.trim());
-    }
-
-    const rawRemittance = remittanceParts.join(' ').replace(/\s+/g, ' ').trim();
-
+    const rawRemittance = extractRawRemittanceText(raw);
+    const rawBookingDate = normalizeToDateString(raw.booking_date, 'Europe/Warsaw');
     const txDateCandidate = normalizeToDateString(raw.transaction_date, 'Europe/Warsaw');
     const valDateCandidate = normalizeToDateString(raw.value_date, 'Europe/Warsaw');
-    const remittanceExecDate = extractPkoExecutionDateFromRemittance(
-      rawRemittance,
-      bookingDate
-    );
 
-    const valueDate =
-      (txDateCandidate && txDateCandidate < bookingDate ? txDateCandidate : null) ??
-      remittanceExecDate ??
-      txDateCandidate ??
-      valDateCandidate;
+    let bookingDate: string | null = null;
+    let valueDate: string | null = null;
+
+    if (!isPending) {
+      if (!rawBookingDate) continue;
+      bookingDate = rawBookingDate;
+      const remittanceExecDate = extractPkoExecutionDateFromRemittance(
+        rawRemittance,
+        bookingDate
+      );
+      valueDate =
+        (txDateCandidate && txDateCandidate < bookingDate ? txDateCandidate : null) ??
+        remittanceExecDate ??
+        txDateCandidate ??
+        valDateCandidate;
+    } else {
+      const remittanceAnchor =
+        rawBookingDate ?? valDateCandidate ?? txDateCandidate ?? fallbackDate ?? '2099-12-31';
+      const remittanceExecDate = extractPkoExecutionDateFromRemittance(
+        rawRemittance,
+        remittanceAnchor
+      );
+      const effectiveDate =
+        txDateCandidate ??
+        remittanceExecDate ??
+        valDateCandidate ??
+        rawBookingDate ??
+        (fallbackDate ? normalizeToDateString(fallbackDate, 'Europe/Warsaw') : null);
+      if (!effectiveDate) continue;
+      bookingDate = effectiveDate;
+      valueDate = txDateCandidate ?? remittanceExecDate ?? valDateCandidate ?? effectiveDate;
+    }
 
     const rawCounterparty =
       indicator === 'DBIT'
@@ -182,6 +252,7 @@ export function normalizeEnableBankingTransactions(
           )?.trim() || null;
 
     const balNum =
+      !isPending &&
       raw.balance_after_transaction?.amount !== undefined &&
       raw.balance_after_transaction?.amount !== null
         ? Number(raw.balance_after_transaction.amount)
@@ -193,7 +264,6 @@ export function normalizeEnableBankingTransactions(
       rawCounterparty
     );
 
-    // Deterministic ID calculation
     const candidateRef = raw.entry_reference?.trim() || raw.transaction_id?.trim() || '';
     const sanitizedRef =
       candidateRef && !['0', 'null', 'undefined', 'n/a', 'none'].includes(candidateRef.toLowerCase())
@@ -202,42 +272,74 @@ export function normalizeEnableBankingTransactions(
 
     let id: string;
     let nullBalanceFallbackId: string | undefined;
-    if (sanitizedRef.length >= 3) {
-      const baseRefId = `pko_${sanitizedRef}`;
-      if (!usedIds.has(baseRefId)) {
-        id = baseRefId;
-      } else {
-        let suffix = 1;
-        while (usedIds.has(`${baseRefId}_${suffix}`)) {
-          suffix++;
+
+    if (!isPending) {
+      if (sanitizedRef.length >= 3) {
+        bookedRefSet.add(sanitizedRef);
+        const baseRefId = `pko_${sanitizedRef}`;
+        if (!usedIds.has(baseRefId)) {
+          id = baseRefId;
+        } else {
+          let suffix = 1;
+          while (usedIds.has(`${baseRefId}_${suffix}`)) {
+            suffix++;
+          }
+          id = `${baseRefId}_${suffix}`;
         }
-        id = `${baseRefId}_${suffix}`;
-      }
-    } else {
-      const tupleSignature = `${bookingDate}|${positiveAmount.toFixed(2)}|${indicator}|${rawRemittance}|${balanceAfter !== null ? balanceAfter.toFixed(2) : ''}`;
-      const sameDayIndex = signatureCounts.get(tupleSignature) ?? 0;
-      signatureCounts.set(tupleSignature, sameDayIndex + 1);
+      } else {
+        const tupleSignature = `${bookingDate}|${positiveAmount.toFixed(2)}|${indicator}|${rawRemittance}|${balanceAfter !== null ? balanceAfter.toFixed(2) : ''}`;
+        const sameDayIndex = signatureCounts.get(tupleSignature) ?? 0;
+        signatureCounts.set(tupleSignature, sameDayIndex + 1);
 
-      id = buildFallbackTransactionHashId({
-        bookingDate,
-        amount: positiveAmount,
-        indicator,
-        rawRemittance,
-        balanceAfter,
-        sameDayIndex,
-      });
-
-      if (balanceAfter !== null) {
-        const nullBalTuple = `${bookingDate}|${positiveAmount.toFixed(2)}|${indicator}|${rawRemittance}|`;
-        const nullBalIndex = nullBalanceSignatureCounts.get(nullBalTuple) ?? 0;
-        nullBalanceSignatureCounts.set(nullBalTuple, nullBalIndex + 1);
-        nullBalanceFallbackId = buildFallbackTransactionHashId({
+        id = buildFallbackTransactionHashId({
           bookingDate,
           amount: positiveAmount,
           indicator,
           rawRemittance,
-          balanceAfter: null,
-          sameDayIndex: nullBalIndex,
+          balanceAfter,
+          sameDayIndex,
+        });
+
+        if (balanceAfter !== null) {
+          const nullBalTuple = `${bookingDate}|${positiveAmount.toFixed(2)}|${indicator}|${rawRemittance}|`;
+          const nullBalIndex = nullBalanceSignatureCounts.get(nullBalTuple) ?? 0;
+          nullBalanceSignatureCounts.set(nullBalTuple, nullBalIndex + 1);
+          nullBalanceFallbackId = buildFallbackTransactionHashId({
+            bookingDate,
+            amount: positiveAmount,
+            indicator,
+            rawRemittance,
+            balanceAfter: null,
+            sameDayIndex: nullBalIndex,
+          });
+        }
+      }
+    } else {
+      // Skip pending hold if its exact bank reference has already settled in BOOK
+      if (sanitizedRef.length >= 3 && bookedRefSet.has(sanitizedRef)) {
+        continue;
+      }
+      if (sanitizedRef.length >= 3) {
+        const basePendingId = `${PENDING_PKO_ID_PREFIX}${sanitizedRef}`;
+        if (!usedIds.has(basePendingId)) {
+          id = basePendingId;
+        } else {
+          let suffix = 1;
+          while (usedIds.has(`${basePendingId}_${suffix}`)) {
+            suffix++;
+          }
+          id = `${basePendingId}_${suffix}`;
+        }
+      } else {
+        const pendingTuple = `${bookingDate}|${positiveAmount.toFixed(2)}|${indicator}|${rawRemittance}`;
+        const sameDayIndex = pendingSignatureCounts.get(pendingTuple) ?? 0;
+        pendingSignatureCounts.set(pendingTuple, sameDayIndex + 1);
+        id = buildFallbackPendingTransactionHashId({
+          effectiveDate: bookingDate,
+          amount: positiveAmount,
+          indicator,
+          rawRemittance,
+          sameDayIndex,
         });
       }
     }
@@ -258,6 +360,7 @@ export function normalizeEnableBankingTransactions(
       rawRemittance,
       counterpartyAccount,
       balanceAfter,
+      ...(isPending ? { isPending: true } : {}),
     });
   }
 
@@ -280,10 +383,10 @@ export interface PlannedNewTransactionRow {
   counterpartyAccount: string | null;
   balanceAfter: string | null;
   isExcluded: boolean;
-  isManualOverride: false;
+  isManualOverride: boolean;
   isRecurring: boolean;
   aiConfidence: number | null;
-  userNote: null;
+  userNote: string | null;
 }
 
 export interface PlannedSyncDiff {
@@ -506,6 +609,7 @@ export function serializePkoTransaction(
     isExcluded: row.isExcluded,
     isManualOverride: row.isManualOverride,
     isRecurring: row.isRecurring,
+    isPending: row.id.startsWith(PENDING_PKO_ID_PREFIX),
     aiConfidence: row.aiConfidence ?? null,
     userNote: row.userNote ?? null,
     syncedAt: row.syncedAt instanceof Date ? row.syncedAt.toISOString() : String(row.syncedAt),
@@ -554,12 +658,17 @@ export async function ensurePkoSyncStatusRow(db: AppDb) {
 }
 
 export async function getPkoStatusResponse(db: AppDb): Promise<PkoSyncStatusResponse> {
-  const [row, countRows] = await Promise.all([
+  const [row, countRows, pendingCountRows] = await Promise.all([
     ensurePkoSyncStatusRow(db),
     db.select({ total: count() }).from(pkoTransactions),
+    db
+      .select({ total: count() })
+      .from(pkoTransactions)
+      .where(like(pkoTransactions.id, `${PENDING_PKO_ID_PREFIX}%`)),
   ]);
 
   const totalTransactionsCount = Number(countRows[0]?.total ?? 0);
+  const pendingTransactionsCount = Number(pendingCountRows[0]?.total ?? 0);
   const { effectiveStatus, daysRemaining } = computeConsentHealth(
     row.consentValidUntil,
     row.lastSyncStatus
@@ -587,6 +696,7 @@ export async function getPkoStatusResponse(db: AppDb): Promise<PkoSyncStatusResp
     lastSyncMessage: row.lastSyncMessage ?? null,
     lastSyncedDateFrom: row.lastSyncedDateFrom ?? null,
     totalTransactionsCount,
+    pendingTransactionsCount,
   };
 }
 
@@ -1131,8 +1241,156 @@ export function computeAdaptiveSyncLookbackDays(
   return Math.min(180, Math.max(minDays, elapsedDays + 5));
 }
 
+export interface ExistingPendingDbRow {
+  id: string;
+  bookingDate: string;
+  valueDate: string | null;
+  amount: string | number;
+  creditDebitIndicator: CreditDebitIndicator;
+  direction: PkoTransaction['direction'];
+  category: PkoTransaction['category'];
+  merchantName: string;
+  rawCounterparty: string | null;
+  rawRemittance: string;
+  isExcluded: boolean;
+  isManualOverride: boolean;
+  isRecurring: boolean;
+  userNote: string | null;
+}
+
+function normalizeMatchToken(text: string | null | undefined): string {
+  return (text ?? '')
+    .toLowerCase()
+    .normalize('NFD')
+    .replace(/[\u0300-\u036f]/g, '')
+    .replace(/ł/g, 'l')
+    .replace(/[^a-z0-9]+/g, '');
+}
+
 /**
- * Executes an idempotent PKO Bank Polski balance + transactions sync.
+ * Pure settlement reconciler for `pko_pdng_*` card holds:
+ * - Identifies stale pending rows that settled into `BOOK` or were cancelled/released by PKO.
+ * - Carries over any manual category/merchant/exclusion/note edits from a settled pending hold
+ *   onto its newly booked `pko_*` counterpart so user triage work is never lost.
+ */
+export function reconcileSettledPendingRows(params: {
+  toInsert: readonly PlannedNewTransactionRow[];
+  existingPendingRows: readonly ExistingPendingDbRow[];
+  activePendingIds: ReadonlySet<string>;
+  pendingFetchSucceeded: boolean;
+  todayWarsaw: string;
+}): {
+  reconciledToInsert: PlannedNewTransactionRow[];
+  stalePendingIdsToDelete: string[];
+  carriedOverOverridesCount: number;
+} {
+  const {
+    toInsert,
+    existingPendingRows,
+    activePendingIds,
+    pendingFetchSucceeded,
+    todayWarsaw,
+  } = params;
+
+  const reconciledToInsert = toInsert.map((row) => ({ ...row }));
+  const claimedBookedIndices = new Set<number>();
+  const stalePendingIdsToDelete: string[] = [];
+  let carriedOverOverridesCount = 0;
+
+  for (const pendingRow of existingPendingRows) {
+    if (activePendingIds.has(pendingRow.id)) {
+      continue;
+    }
+
+    const pendingAmt = Number(pendingRow.amount);
+    const pendingDate = pendingRow.valueDate ?? pendingRow.bookingDate;
+    const pendingMerchNorm = normalizeMatchToken(pendingRow.merchantName);
+    const pendingRawNorm = normalizeMatchToken(
+      `${pendingRow.rawCounterparty ?? ''} ${pendingRow.rawRemittance}`
+    );
+
+    let bestIdx = -1;
+    let bestScore = -1;
+
+    for (let i = 0; i < reconciledToInsert.length; i++) {
+      if (claimedBookedIndices.has(i)) continue;
+      const candidate = reconciledToInsert[i];
+      if (candidate.id.startsWith(PENDING_PKO_ID_PREFIX)) continue;
+      if (candidate.creditDebitIndicator !== pendingRow.creditDebitIndicator) continue;
+
+      const candAmt = Number(candidate.amount);
+      const amtDiff = Math.abs(candAmt - pendingAmt);
+      const maxTolerance = Math.max(1.0, pendingAmt * 0.03);
+      if (!Number.isFinite(amtDiff) || amtDiff > maxTolerance) continue;
+
+      const candDate = candidate.valueDate ?? candidate.bookingDate;
+      const dayDist = Math.abs(diffCalendarDays(pendingDate, candDate));
+      if (dayDist > 10) continue;
+
+      const candMerchNorm = normalizeMatchToken(candidate.merchantName);
+      const candRawNorm = normalizeMatchToken(
+        `${candidate.rawCounterparty ?? ''} ${candidate.rawRemittance}`
+      );
+
+      const merchantOverlap =
+        pendingMerchNorm.length >= 3 &&
+        candMerchNorm.length >= 3 &&
+        (candMerchNorm.includes(pendingMerchNorm.slice(0, Math.min(6, pendingMerchNorm.length))) ||
+          pendingMerchNorm.includes(candMerchNorm.slice(0, Math.min(6, candMerchNorm.length))));
+
+      const rawOverlap =
+        pendingMerchNorm.length >= 4 &&
+        (candRawNorm.includes(pendingMerchNorm) || pendingRawNorm.includes(candMerchNorm));
+
+      const exactAmtNearDate = amtDiff < 0.01 && dayDist <= 3;
+
+      if (!merchantOverlap && !rawOverlap && !exactAmtNearDate) continue;
+
+      const score =
+        (amtDiff < 0.01 ? 50 : 20) +
+        (merchantOverlap ? 40 : rawOverlap ? 25 : 0) -
+        dayDist * 3;
+      if (score > bestScore) {
+        bestScore = score;
+        bestIdx = i;
+      }
+    }
+
+    if (bestIdx >= 0) {
+      claimedBookedIndices.add(bestIdx);
+      stalePendingIdsToDelete.push(pendingRow.id);
+      const target = reconciledToInsert[bestIdx];
+
+      if (pendingRow.isManualOverride) {
+        target.category = pendingRow.category;
+        target.direction = pendingRow.direction;
+        target.merchantName = pendingRow.merchantName;
+        target.isExcluded = pendingRow.isExcluded;
+        target.isRecurring = pendingRow.isRecurring;
+        target.isManualOverride = true;
+        carriedOverOverridesCount++;
+      }
+      if (pendingRow.userNote && !target.userNote) {
+        target.userNote = pendingRow.userNote;
+      }
+      continue;
+    }
+
+    const ageDays = diffCalendarDays(pendingRow.bookingDate, todayWarsaw);
+    if (pendingFetchSucceeded || ageDays > 14) {
+      stalePendingIdsToDelete.push(pendingRow.id);
+    }
+  }
+
+  return {
+    reconciledToInsert,
+    stalePendingIdsToDelete,
+    carriedOverOverridesCount,
+  };
+}
+
+/**
+ * Executes an idempotent PKO Bank Polski balance + transactions sync (including live HOLD/PDNG card holds).
  * STRICT NON-INTERFERENCE: Never touches `snapshots` or `snapshot_balances`.
  */
 export async function syncPkoAccount(
@@ -1158,15 +1416,38 @@ export async function syncPkoAccount(
 
     const todayWarsaw = getTodayInTimeZone('Europe/Warsaw');
     const dateFrom = addDaysToDateString(todayWarsaw, -(daysLookback - 1));
+    const pendingLookbackDays = Math.min(daysLookback, 30);
+    const pendingDateFrom = addDaysToDateString(todayWarsaw, -(pendingLookbackDays - 1));
 
-    const [balanceResult, rawTransactions, rules] = await Promise.all([
-      ebClient.fetchLatestBalance(statusRow.accountUid),
-      ebClient.fetchAllTransactions(statusRow.accountUid, dateFrom),
-      listPkoRules(db),
-    ]);
+    const fetchPendingPromise =
+      typeof ebClient.fetchPendingAndHoldTransactions === 'function'
+        ? ebClient.fetchPendingAndHoldTransactions(statusRow.accountUid, pendingDateFrom)
+        : Promise.resolve({ transactions: [] as EnableBankingRawTransaction[], succeeded: true });
+
+    const [balanceResult, rawBookedTransactions, pendingFetch, rules, existingPendingRows] =
+      await Promise.all([
+        ebClient.fetchLatestBalance(statusRow.accountUid),
+        ebClient.fetchAllTransactions(statusRow.accountUid, dateFrom),
+        fetchPendingPromise,
+        listPkoRules(db),
+        db
+          .select()
+          .from(pkoTransactions)
+          .where(like(pkoTransactions.id, `${PENDING_PKO_ID_PREFIX}%`)),
+      ]);
 
     const userExamples = await buildUserFewShotExamples(db, rules);
-    const normalizedTxs = normalizeEnableBankingTransactions(rawTransactions);
+    const normalizedTxs = normalizeEnableBankingTransactions(
+      [...rawBookedTransactions, ...pendingFetch.transactions],
+      { includePending: true, fallbackDate: todayWarsaw }
+    );
+
+    const activePendingIds = new Set(
+      normalizedTxs.filter((t) => t.isPending).map((t) => t.id)
+    );
+    const fetchedBookedCount = normalizedTxs.length - activePendingIds.size;
+    const fetchedPendingCount = activePendingIds.size;
+
     const lookupIds = Array.from(
       new Set(
         normalizedTxs.flatMap((t) =>
@@ -1196,6 +1477,19 @@ export async function syncPkoAccount(
       userExamples,
     });
 
+    const defaultContainedPending = rawBookedTransactions.some((r) => {
+      const st = typeof r.status === 'string' ? r.status.trim().toUpperCase() : '';
+      return st === 'PDNG' || st === 'HOLD';
+    });
+
+    const { reconciledToInsert, stalePendingIdsToDelete } = reconcileSettledPendingRows({
+      toInsert: plan.toInsert,
+      existingPendingRows,
+      activePendingIds,
+      pendingFetchSucceeded: pendingFetch.succeeded || defaultContainedPending,
+      todayWarsaw,
+    });
+
     const now = new Date();
     const { effectiveStatus: healthStatus } = computeConsentHealth(
       statusRow.consentValidUntil,
@@ -1209,10 +1503,16 @@ export async function syncPkoAccount(
         : dateFrom;
 
     await db.transaction(async (tx) => {
-      if (plan.toInsert.length > 0) {
+      if (stalePendingIdsToDelete.length > 0) {
+        await tx
+          .delete(pkoTransactions)
+          .where(inArray(pkoTransactions.id, stalePendingIdsToDelete));
+      }
+
+      if (reconciledToInsert.length > 0) {
         await tx
           .insert(pkoTransactions)
-          .values(plan.toInsert)
+          .values(reconciledToInsert)
           .onConflictDoNothing();
       }
 
@@ -1228,6 +1528,14 @@ export async function syncPkoAccount(
           );
       }
 
+      const pendingSummarySuffix =
+        fetchedPendingCount > 0 || stalePendingIdsToDelete.length > 0
+          ? `, ${fetchedPendingCount} active hold(s)` +
+            (stalePendingIdsToDelete.length > 0
+              ? `, ${stalePendingIdsToDelete.length} settled hold(s) cleared`
+              : '')
+          : '';
+
       await tx
         .update(pkoSyncStatus)
         .set({
@@ -1239,7 +1547,7 @@ export async function syncPkoAccount(
             : {}),
           lastSyncAt: now,
           lastSyncStatus: healthStatus,
-          lastSyncMessage: `Synced ${plan.toInsert.length} new transaction(s) (${normalizedTxs.length} booked checked from ${dateFrom}).`,
+          lastSyncMessage: `Synced ${reconciledToInsert.length} new transaction(s) (${fetchedBookedCount} booked checked from ${dateFrom}${pendingSummarySuffix}).`,
           lastSyncedDateFrom: earliestSynced,
         })
         .where(eq(pkoSyncStatus.id, 1));
@@ -1249,8 +1557,10 @@ export async function syncPkoAccount(
       status: healthStatus,
       daysLookback,
       dateFrom,
-      fetchedBookedCount: normalizedTxs.length,
-      newCount: plan.toInsert.length,
+      fetchedBookedCount,
+      fetchedPendingCount,
+      stalePendingRemovedCount: stalePendingIdsToDelete.length,
+      newCount: reconciledToInsert.length,
       existingSkippedCount: plan.existingSkippedCount,
       rulesMatchedCount: plan.rulesMatchedCount,
       geminiCategorizedCount: plan.geminiCategorizedCount,

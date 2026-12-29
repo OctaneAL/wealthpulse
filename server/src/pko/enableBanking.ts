@@ -191,6 +191,7 @@ export interface EnableBankingRawTransaction {
   };
   remittance_information?: string[] | string;
   additional_information?: string;
+  note?: string;
   bank_transaction_code?: {
     description?: string;
     code?: string;
@@ -537,9 +538,9 @@ export class EnableBankingClient {
     return selectPrimaryBalance(res?.balances ?? []);
   }
 
-  async fetchAllTransactions(
+  private async fetchTransactionsPaginated(
     accountUid: string,
-    dateFrom: string
+    params: { dateFrom?: string; transactionStatus?: 'BOOK' | 'PDNG' | 'HOLD' }
   ): Promise<EnableBankingRawTransaction[]> {
     const all: EnableBankingRawTransaction[] = [];
     let continuationKey: string | undefined;
@@ -547,7 +548,13 @@ export class EnableBankingClient {
     const maxPages = 100;
 
     for (let page = 0; page < maxPages; page++) {
-      const qs = new URLSearchParams({ date_from: dateFrom });
+      const qs = new URLSearchParams();
+      if (params.dateFrom) {
+        qs.set('date_from', params.dateFrom);
+      }
+      if (params.transactionStatus) {
+        qs.set('transaction_status', params.transactionStatus);
+      }
       if (continuationKey) {
         qs.set('continuation_key', continuationKey);
       }
@@ -558,7 +565,13 @@ export class EnableBankingClient {
       }>('GET', `/accounts/${encodeURIComponent(accountUid)}/transactions?${qs.toString()}`);
 
       if (Array.isArray(res?.transactions)) {
-        all.push(...res.transactions);
+        for (const item of res.transactions) {
+          all.push(
+            params.transactionStatus && !item.status?.trim()
+              ? { ...item, status: params.transactionStatus }
+              : item
+          );
+        }
       }
 
       const nextKey = res?.continuation_key?.trim();
@@ -570,6 +583,55 @@ export class EnableBankingClient {
     }
 
     return all;
+  }
+
+  async fetchAllTransactions(
+    accountUid: string,
+    dateFrom: string
+  ): Promise<EnableBankingRawTransaction[]> {
+    return this.fetchTransactionsPaginated(accountUid, { dateFrom });
+  }
+
+  /**
+   * Fetches unbooked card holds (`HOLD` -> PolishAPI `/getHolds`, *blokady*) and pending items (`PDNG`).
+   * Gracefully catches non-auth ASPSP errors (e.g. unsupported filter or rate-limit) so booked sync never breaks.
+   */
+  async fetchPendingAndHoldTransactions(
+    accountUid: string,
+    dateFrom: string
+  ): Promise<{ transactions: EnableBankingRawTransaction[]; succeeded: boolean }> {
+    const combined: EnableBankingRawTransaction[] = [];
+    const seenKeys = new Set<string>();
+    let anySucceeded = false;
+
+    for (const status of ['HOLD', 'PDNG'] as const) {
+      try {
+        const rows = await this.fetchTransactionsPaginated(accountUid, {
+          dateFrom,
+          transactionStatus: status,
+        });
+        anySucceeded = true;
+        for (const row of rows) {
+          const refKey = row.entry_reference?.trim() || row.transaction_id?.trim() || '';
+          const dedupKey = refKey
+            ? `ref:${refKey}`
+            : `sig:${row.transaction_date ?? row.value_date ?? row.booking_date ?? ''}|${row.transaction_amount?.amount ?? ''}|${row.credit_debit_indicator ?? ''}|${Array.isArray(row.remittance_information) ? row.remittance_information.join(' ') : row.remittance_information ?? ''}|${row.additional_information ?? ''}|${row.note ?? ''}`;
+          if (refKey && seenKeys.has(dedupKey)) continue;
+          seenKeys.add(dedupKey);
+          combined.push(row);
+        }
+      } catch (err) {
+        if (err instanceof ConsentExpiredError) {
+          throw err;
+        }
+        console.warn(
+          `[pko] Non-fatal warning fetching ${status} transactions:`,
+          err instanceof Error ? err.message : err
+        );
+      }
+    }
+
+    return { transactions: combined, succeeded: anySucceeded };
   }
 }
 

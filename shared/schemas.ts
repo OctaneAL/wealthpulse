@@ -258,6 +258,7 @@ export interface PkoSyncStatusResponse {
   lastSyncMessage: string | null;
   lastSyncedDateFrom: string | null;
   totalTransactionsCount: number;
+  pendingTransactionsCount?: number;
 }
 
 export interface PkoTransaction {
@@ -278,6 +279,7 @@ export interface PkoTransaction {
   isExcluded: boolean;
   isManualOverride: boolean;
   isRecurring: boolean;
+  isPending?: boolean;
   aiConfidence: number | null;
   userNote: string | null;
   syncedAt: string;
@@ -322,6 +324,8 @@ export interface PkoSyncRunResult {
   daysLookback: number;
   dateFrom: string;
   fetchedBookedCount: number;
+  fetchedPendingCount?: number;
+  stalePendingRemovedCount?: number;
   newCount: number;
   existingSkippedCount: number;
   rulesMatchedCount: number;

@@ -1,7 +1,7 @@
 import React, { useMemo } from 'react';
 import { CalendarDays, ChevronLeft, ChevronRight, Sparkles, X } from 'lucide-react';
 import { formatMoney } from '@shared/fx';
-import type { ExpenseMonthOption } from '@shared/pko';
+import type { ExpenseDateBasis, ExpenseMonthOption } from '@shared/pko';
 import {
   computeMonthlySpendHeatmap,
   type HeatmapIntensity,
@@ -50,6 +50,7 @@ interface SpendCalendarHeatmapProps {
   todayStr: string;
   displayCurrency: Currency;
   toDisplayAmount: (pln: number) => number;
+  dateBasis?: ExpenseDateBasis;
 }
 
 export function SpendCalendarHeatmap({
@@ -62,12 +63,16 @@ export function SpendCalendarHeatmap({
   todayStr,
   displayCurrency,
   toDisplayAmount,
+  dateBasis = 'purchase',
 }: SpendCalendarHeatmapProps) {
   const { privacyBlur } = useWealth();
 
   const heatmap = useMemo(
-    () => computeMonthlySpendHeatmap(allTransactions, monthKey, todayStr),
-    [allTransactions, monthKey, todayStr]
+    () =>
+      computeMonthlySpendHeatmap(allTransactions, monthKey, todayStr, {
+        dateBasis,
+      }),
+    [allTransactions, dateBasis, monthKey, todayStr]
   );
 
   const activeMonthIdx = useMemo(

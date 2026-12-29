@@ -3,6 +3,7 @@ import {
   dateToUtcNoonMs,
   diffCalendarDays,
   formatDisplayDate,
+  isValidDateString,
 } from './dates';
 import {
   computeFxAttribution,
@@ -27,6 +28,30 @@ const RANGE_DAYS: Record<Exclude<TimeRangeKey, 'ALL'>, number> = {
   '6M': 183,
   '1Y': 365,
 };
+
+function round2(n: number): number {
+  const r = Number(n.toFixed(2));
+  return Object.is(r, -0) ? 0 : r;
+}
+
+function nextYearMonth(ym: string): string {
+  const year = Number(ym.slice(0, 4));
+  const month = Number(ym.slice(5, 7));
+  if (month >= 12) {
+    return `${String(year + 1).padStart(4, '0')}-01`;
+  }
+  return `${String(year).padStart(4, '0')}-${String(month + 1).padStart(2, '0')}`;
+}
+
+function endOfYearMonth(ym: string): string {
+  const year = Number(ym.slice(0, 4));
+  const month = Number(ym.slice(5, 7));
+  const probe = new Date(Date.UTC(year, month, 0, 12, 0, 0));
+  const y = String(probe.getUTCFullYear()).padStart(4, '0');
+  const m = String(probe.getUTCMonth() + 1).padStart(2, '0');
+  const d = String(probe.getUTCDate()).padStart(2, '0');
+  return `${y}-${m}-${d}`;
+}
 
 export function sortSnapshotsAsc<T extends Pick<Snapshot, 'date'>>(snapshots: readonly T[]): T[] {
   return [...snapshots].sort((a, b) => a.date.localeCompare(b.date));
@@ -132,7 +157,6 @@ export function computeIntervalDelta(
   }
 
   const cutoffDate = addDaysToDateString(latest.date, -targetDays);
-  // Prefer the latest snapshot on or before cutoffDate
   let anchor: Snapshot | null = null;
   for (let i = sorted.length - 2; i >= 0; i--) {
     if (sorted[i].date <= cutoffDate) {
@@ -153,11 +177,94 @@ export function computeIntervalDelta(
   };
 }
 
+/**
+ * Computes time-weighted, FX-neutral monthly real savings velocity over a trailing window (default 183d).
+ * - Immune to clustered snapshot frequencies and skipped months (divides exact telescoped realGrowth by elapsed calendar days).
+ * - Guards against early-month pre-payday dips when an uncompleted current month (< day 20) follows >= 25d of completed history.
+ */
+export function computeTrailingRealMonthlyVelocity(
+  snapshots: readonly Snapshot[],
+  accounts: readonly Account[],
+  baseCurrency: Currency,
+  latestRates: FxRates,
+  options?: {
+    todayDate?: string;
+    lookbackDays?: number;
+  }
+): number {
+  const sorted = sortSnapshotsAsc(snapshots);
+  if (sorted.length < 2) return 0;
+
+  const lookbackDays = Math.max(30, options?.lookbackDays ?? 183);
+  const todayDate = options?.todayDate;
+
+  let endIdx = sorted.length - 1;
+  const latest = sorted[endIdx];
+
+  // If latest snapshot is early (< day 20) inside the current in-progress month and we have >= 25d of completed prior history,
+  // anchor the trailing velocity window to the end of the last completed month so pre-payday spending doesn't skew ETAs.
+  if (
+    todayDate &&
+    isValidDateString(todayDate) &&
+    latest.date.slice(0, 7) === todayDate.slice(0, 7) &&
+    todayDate < endOfYearMonth(todayDate.slice(0, 7)) &&
+    Number(latest.date.slice(8, 10)) < 20
+  ) {
+    const currentMonthStart = `${todayDate.slice(0, 7)}-01`;
+    let prevCompletedIdx = -1;
+    for (let i = sorted.length - 2; i >= 0; i--) {
+      if (sorted[i].date < currentMonthStart) {
+        prevCompletedIdx = i;
+        break;
+      }
+    }
+    if (
+      prevCompletedIdx >= 1 &&
+      diffCalendarDays(sorted[0].date, sorted[prevCompletedIdx].date) >= 25
+    ) {
+      endIdx = prevCompletedIdx;
+    }
+  }
+
+  const endSnap = sorted[endIdx];
+  const cutoffDate = addDaysToDateString(endSnap.date, -lookbackDays);
+
+  let startIdx = 0;
+  for (let i = endIdx - 1; i >= 0; i--) {
+    if (sorted[i].date <= cutoffDate) {
+      startIdx = i;
+      break;
+    }
+  }
+
+  if (startIdx >= endIdx) {
+    startIdx = Math.max(0, endIdx - 1);
+  }
+
+  const spanDays = diffCalendarDays(sorted[startIdx].date, endSnap.date);
+  if (spanDays <= 0) return 0;
+
+  let totalRealGrowth = 0;
+  for (let i = startIdx + 1; i <= endIdx; i++) {
+    const stepAttr = computeFxAttribution(
+      sorted[i - 1],
+      sorted[i],
+      accounts,
+      baseCurrency,
+      latestRates
+    );
+    totalRealGrowth += stepAttr.realGrowth;
+  }
+
+  return round2((totalRealGrowth / spanDays) * 30.4375);
+}
+
 export interface TimelineChartPoint {
   date: string;
   epochMs: number;
   note: string | null;
   netWorth?: number;
+  constantFxNetWorth?: number;
   liquid?: number;
   investment?: number;
   blocked?: number;
@@ -186,47 +293,54 @@ export function buildTimelineSeries(
 
   const points: TimelineChartPoint[] = source.map((snap) => {
     const val = computeSnapshotValuation(snap, accounts, baseCurrency, latestRates);
+    const constFxVal = computeSnapshotValuation(
+      { balances: snap.balances, fxRates: latestRates },
+      accounts,
+      baseCurrency,
+      latestRates
+    );
     return {
       date: snap.date,
       epochMs: dateToUtcNoonMs(snap.date),
       note: snap.note && snap.note.trim() ? snap.note.trim() : null,
-      netWorth: Number(val.netWorth.toFixed(2)),
-      liquid: Number(val.pillars.liquid.toFixed(2)),
-      investment: Number(val.pillars.investment.toFixed(2)),
-      blocked: Number(val.pillars.blocked.toFixed(2)),
+      netWorth: round2(val.netWorth),
+      constantFxNetWorth: round2(constFxVal.netWorth),
+      liquid: round2(val.pillars.liquid),
+      investment: round2(val.pillars.investment),
+      blocked: round2(val.pillars.blocked),
       isForecast: false,
     };
   });
 
-  if (includeForecast && points.length >= 2) {
-    // Fit linear regression over up to last 90 days of historical points (or all points in view if >= 2)
+  if (includeForecast && sorted.length >= 2 && points.length >= 1) {
+    // Time-weighted, FX-neutral real savings slope over trailing ~90 days (immune to FX noise and clustered snapshot logs)
     const regWindowCutoff = addDaysToDateString(latestDate, -90);
-    const allValued = sorted
-      .filter((s) => s.date >= regWindowCutoff)
-      .map((s) => ({
-        date: s.date,
-        epochMs: dateToUtcNoonMs(s.date),
-        nw: computeSnapshotValuation(s, accounts, baseCurrency, latestRates).netWorth,
-      }));
-    const regPoints =
-      allValued.length >= 2
-        ? allValued
-        : points.map((p) => ({ date: p.date, epochMs: p.epochMs, nw: p.netWorth ?? 0 }));
-
-    const t0 = regPoints[0].epochMs;
-    const xs = regPoints.map((p) => (p.epochMs - t0) / 86_400_000);
-    const ys = regPoints.map((p) => p.nw);
-    const n = xs.length;
-    const meanX = xs.reduce((a, b) => a + b, 0) / n;
-    const meanY = ys.reduce((a, b) => a + b, 0) / n;
-
-    let num = 0;
-    let den = 0;
-    for (let i = 0; i < n; i++) {
-      num += (xs[i] - meanX) * (ys[i] - meanY);
-      den += (xs[i] - meanX) * (xs[i] - meanX);
+    let startIdx = 0;
+    for (let i = sorted.length - 2; i >= 0; i--) {
+      if (sorted[i].date <= regWindowCutoff) {
+        startIdx = i;
+        break;
+      }
     }
-    const dailySlope = den > 0 ? num / den : 0;
+
+    const regSnaps = sorted.slice(startIdx);
+    const totalDays =
+      regSnaps.length >= 2
+        ? diffCalendarDays(regSnaps[0].date, regSnaps[regSnaps.length - 1].date)
+        : 0;
+
+    let totalRealGrowth = 0;
+    for (let i = 1; i < regSnaps.length; i++) {
+      totalRealGrowth += computeFxAttribution(
+        regSnaps[i - 1],
+        regSnaps[i],
+        accounts,
+        baseCurrency,
+        latestRates
+      ).realGrowth;
+    }
+
+    const dailyRealSlope = totalDays > 0 ? totalRealGrowth / totalDays : 0;
 
     // Anchor forecastNetWorth on the final historical point so the dashed line connects cleanly
     const lastHist = points[points.length - 1];
@@ -235,7 +349,7 @@ export function buildTimelineSeries(
 
     for (const stepDays of [15, 30, 45, 60, 75, 90]) {
       const futureDate = addDaysToDateString(lastHist.date, stepDays);
-      const projected = Number((lastNw + dailySlope * stepDays).toFixed(2));
+      const projected = round2(lastNw + dailyRealSlope * stepDays);
       points.push({
         date: futureDate,
         epochMs: dateToUtcNoonMs(futureDate),
@@ -255,15 +369,19 @@ export interface MonthlyVelocityPoint {
   totalDelta: number;
   realGrowth: number;
   fxImpact: number;
-  rolling3mAvg: number;
+  rolling3mAvg: number; // FX-stripped 3-month rolling real savings average
   endNetWorth: number;
+  elapsedDays: number;
+  isPartialMonth: boolean;
+  isInterpolated: boolean;
 }
 
 export function buildMonthlyVelocitySeries(
   snapshots: readonly Snapshot[],
   accounts: readonly Account[],
   baseCurrency: Currency,
-  latestRates: FxRates
+  latestRates: FxRates,
+  todayDate?: string
 ): MonthlyVelocityPoint[] {
   const sorted = sortSnapshotsAsc(snapshots);
   if (sorted.length < 2) return [];
@@ -276,7 +394,7 @@ export function buildMonthlyVelocitySeries(
   }
 
   const monthEntries = Array.from(byMonth.entries()).sort(([a], [b]) => a.localeCompare(b));
-  const rawPoints: Omit<MonthlyVelocityPoint, 'rolling3mAvg'>[] = [];
+  const rawPoints: Omit<MonthlyVelocityPoint, 'rolling3mAvg' | 'isPartialMonth'>[] = [];
 
   // If all snapshots fall in a single month, still compare earliest vs latest in that month
   if (monthEntries.length === 1) {
@@ -284,20 +402,29 @@ export function buildMonthlyVelocitySeries(
     const last = sorted[sorted.length - 1];
     const attr = computeFxAttribution(first, last, accounts, baseCurrency, latestRates);
     const month = monthEntries[0][0];
+    const isPartialMonth = Boolean(
+      todayDate &&
+        isValidDateString(todayDate) &&
+        month === todayDate.slice(0, 7) &&
+        todayDate < endOfYearMonth(month)
+    );
     return [
       {
         month,
         monthLabel: formatDisplayDate(`${month}-01`, 'monthYear'),
-        totalDelta: Number(attr.totalNetWorthDelta.toFixed(2)),
-        realGrowth: Number(attr.realGrowth.toFixed(2)),
-        fxImpact: Number(attr.fxImpact.toFixed(2)),
-        rolling3mAvg: Number(attr.totalNetWorthDelta.toFixed(2)),
-        endNetWorth: Number(attr.currNetWorth.toFixed(2)),
+        totalDelta: round2(attr.totalNetWorthDelta),
+        realGrowth: round2(attr.realGrowth),
+        fxImpact: round2(attr.fxImpact),
+        rolling3mAvg: round2(attr.realGrowth),
+        endNetWorth: round2(attr.currNetWorth),
+        elapsedDays: Math.max(1, diffCalendarDays(first.date, last.date)),
+        isPartialMonth,
+        isInterpolated: false,
       },
     ];
   }
 
-  // Also capture first-month intra-month growth if multiple snapshots exist in the very first month
+  // Capture first-month intra-month growth if multiple snapshots exist in the very first month
   const firstMonthKey = monthEntries[0][0];
   const firstMonthFirstSnap = sorted[0];
   const firstMonthEndSnap = monthEntries[0][1];
@@ -312,34 +439,109 @@ export function buildMonthlyVelocitySeries(
     rawPoints.push({
       month: firstMonthKey,
       monthLabel: formatDisplayDate(`${firstMonthKey}-01`, 'monthYear'),
-      totalDelta: Number(attr0.totalNetWorthDelta.toFixed(2)),
-      realGrowth: Number(attr0.realGrowth.toFixed(2)),
-      fxImpact: Number(attr0.fxImpact.toFixed(2)),
-      endNetWorth: Number(attr0.currNetWorth.toFixed(2)),
+      totalDelta: round2(attr0.totalNetWorthDelta),
+      realGrowth: round2(attr0.realGrowth),
+      fxImpact: round2(attr0.fxImpact),
+      endNetWorth: round2(attr0.currNetWorth),
+      elapsedDays: Math.max(1, diffCalendarDays(firstMonthFirstSnap.date, firstMonthEndSnap.date)),
+      isInterpolated: false,
     });
   }
 
   for (let i = 1; i < monthEntries.length; i++) {
-    const [, prevSnap] = monthEntries[i - 1];
+    const [prevMonth, prevSnap] = monthEntries[i - 1];
     const [currMonth, currSnap] = monthEntries[i];
     const attr = computeFxAttribution(prevSnap, currSnap, accounts, baseCurrency, latestRates);
-    rawPoints.push({
-      month: currMonth,
-      monthLabel: formatDisplayDate(`${currMonth}-01`, 'monthYear'),
-      totalDelta: Number(attr.totalNetWorthDelta.toFixed(2)),
-      realGrowth: Number(attr.realGrowth.toFixed(2)),
-      fxImpact: Number(attr.fxImpact.toFixed(2)),
-      endNetWorth: Number(attr.currNetWorth.toFixed(2)),
-    });
+
+    // Enumerate all calendar months from prevMonth+1 .. currMonth so skipped months don't dump 2-3x growth into one bar
+    const monthsInStep: string[] = [];
+    let cursorYm = nextYearMonth(prevMonth);
+    while (cursorYm <= currMonth && monthsInStep.length < 120) {
+      monthsInStep.push(cursorYm);
+      cursorYm = nextYearMonth(cursorYm);
+    }
+
+    if (monthsInStep.length <= 1) {
+      rawPoints.push({
+        month: currMonth,
+        monthLabel: formatDisplayDate(`${currMonth}-01`, 'monthYear'),
+        totalDelta: round2(attr.totalNetWorthDelta),
+        realGrowth: round2(attr.realGrowth),
+        fxImpact: round2(attr.fxImpact),
+        endNetWorth: round2(attr.currNetWorth),
+        elapsedDays: Math.max(1, diffCalendarDays(prevSnap.date, currSnap.date)),
+        isInterpolated: false,
+      });
+      continue;
+    }
+
+    // Proportionally distribute realGrowth & fxImpact by calendar days in each sub-month interval
+    const subSpans: Array<{ month: string; days: number }> = [];
+    let cursorDate = prevSnap.date;
+    for (let k = 0; k < monthsInStep.length; k++) {
+      const mKey = monthsInStep[k];
+      const subEnd = k === monthsInStep.length - 1 ? currSnap.date : endOfYearMonth(mKey);
+      const dCount = Math.max(1, diffCalendarDays(cursorDate, subEnd));
+      subSpans.push({ month: mKey, days: dCount });
+      cursorDate = subEnd;
+    }
+
+    const totalSubDays = subSpans.reduce((s, x) => s + x.days, 0);
+    const targetReal = round2(attr.realGrowth);
+    const targetFx = round2(attr.fxImpact);
+    let allocatedReal = 0;
+    let allocatedFx = 0;
+    let runningNw = attr.prevNetWorth;
+
+    for (let k = 0; k < subSpans.length; k++) {
+      const isLastSub = k === subSpans.length - 1;
+      const ratio = subSpans[k].days / totalSubDays;
+      const subReal = isLastSub
+        ? round2(targetReal - allocatedReal)
+        : round2(targetReal * ratio);
+      const subFx = isLastSub
+        ? round2(targetFx - allocatedFx)
+        : round2(targetFx * ratio);
+
+      allocatedReal = round2(allocatedReal + subReal);
+      allocatedFx = round2(allocatedFx + subFx);
+      const subTotal = round2(subReal + subFx);
+      runningNw = isLastSub ? attr.currNetWorth : runningNw + subTotal;
+
+      rawPoints.push({
+        month: subSpans[k].month,
+        monthLabel: formatDisplayDate(`${subSpans[k].month}-01`, 'monthYear'),
+        totalDelta: subTotal,
+        realGrowth: subReal,
+        fxImpact: subFx,
+        endNetWorth: round2(runningNw),
+        elapsedDays: subSpans[k].days,
+        isInterpolated: !isLastSub,
+      });
+    }
   }
 
   return rawPoints.map((pt, idx) => {
-    const windowStart = Math.max(0, idx - 2);
-    const slice = rawPoints.slice(windowStart, idx + 1);
-    const avg = slice.reduce((sum, item) => sum + item.totalDelta, 0) / slice.length;
+    const isPartialMonth = Boolean(
+      todayDate &&
+        isValidDateString(todayDate) &&
+        pt.month === todayDate.slice(0, 7) &&
+        todayDate < endOfYearMonth(pt.month)
+    );
+
+    // Base rolling 3M average on FX-stripped realGrowth; exclude an unfinished current month from dragging its own benchmark
+    const slice =
+      isPartialMonth && idx >= 1
+        ? rawPoints.slice(Math.max(0, idx - 3), idx)
+        : rawPoints.slice(Math.max(0, idx - 2), idx + 1);
+
+    const avgReal =
+      slice.reduce((sum, item) => sum + item.realGrowth, 0) / Math.max(1, slice.length);
+
     return {
       ...pt,
-      rolling3mAvg: Number(avg.toFixed(2)),
+      isPartialMonth,
+      rolling3mAvg: round2(avgReal),
     };
   });
 }
@@ -378,8 +580,8 @@ export function computeCurrencyExposure(
     const percentage = totalAbs > 0 ? (Math.max(0, baseAmount) / totalAbs) * 100 : 0;
     return {
       currency,
-      nativeAmount: Number(nativeAmount.toFixed(2)),
-      baseAmount: Number(baseAmount.toFixed(2)),
+      nativeAmount: round2(nativeAmount),
+      baseAmount: round2(baseAmount),
       percentage: Number(percentage.toFixed(1)),
     };
   }).sort((a, b) => b.baseAmount - a.baseAmount);

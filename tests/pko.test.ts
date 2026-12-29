@@ -4,7 +4,6 @@ import {
   cleanPkoRemittanceAndMerchant,
   computeCategoryBreakdown,
   computeExpenseCashflowKpis,
-  computeExpenseTimelineBuckets,
   computeExpenseTimelineWindow,
   extractAvailableExpensePeriods,
   groupTransactionsByMerchant,
@@ -813,16 +812,6 @@ describe('PKO PSD2 Normalizer, Polish Cleaner, Offset Netting & Rule Precedence'
     expect(ytdWin.dateFrom).toBe('2026-01-01');
     expect(ytdWin.dateTo).toBe('2026-12-13');
     expect(ytdWin.daysInPeriod).toBe(179);
-
-    // Monthly & Quarterly bucket aggregation omits empty buckets and nets offsets properly
-    const monthBuckets = computeExpenseTimelineBuckets(sampleTxs, 'month');
-    expect(monthBuckets.map((b) => b.key)).toEqual(['2026-06', '2026-07', '2026-12']);
-    expect(monthBuckets[1].realNetSpending).toBe(400); // 500 gross - 100 offset
-    expect(monthBuckets[2].realIncome).toBe(10000);
-    expect(monthBuckets[2].netCashflow).toBe(9600);
-
-    const quarterBuckets = computeExpenseTimelineBuckets(sampleTxs, 'quarter');
-    expect(quarterBuckets.map((b) => b.key)).toEqual(['2026-Q2', '2026-Q3', '2026-Q4']);
   });
 });
 

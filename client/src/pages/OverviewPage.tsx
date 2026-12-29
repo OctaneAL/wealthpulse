@@ -45,6 +45,7 @@ export function OverviewPage() {
     snapshots,
     milestones,
     debts,
+    pkoStatus,
     pkoTransactions,
     baseCurrency,
     fx,
@@ -76,8 +77,16 @@ export function OverviewPage() {
         latestRates: fx.rates,
         pkoTransactions,
         todayStr: todayWarsaw,
+        lastSyncAt: pkoStatus?.lastSyncAt,
       }),
-    [baseCurrency, fx.rates, latestValuation?.pillars.liquid, pkoTransactions, todayWarsaw]
+    [
+      baseCurrency,
+      fx.rates,
+      latestValuation?.pillars.liquid,
+      pkoStatus?.lastSyncAt,
+      pkoTransactions,
+      todayWarsaw,
+    ]
   );
 
   const intervals = useMemo(

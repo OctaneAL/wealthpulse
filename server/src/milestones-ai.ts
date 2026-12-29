@@ -1,6 +1,6 @@
 import { GoogleGenAI } from '@google/genai';
 import {
-  buildMonthlyVelocitySeries,
+  computeTrailingRealMonthlyVelocity,
   sortSnapshotsAsc,
 } from '../../shared/analytics';
 import {
@@ -47,26 +47,13 @@ export function computeDeterministicMilestoneAnalysis(params: {
     : null;
   const currentNetWorthBase = currentVal?.netWorth ?? 0;
 
-  // Estimate monthly real savings velocity from up to the last 6 months of monthly velocity points
-  const monthlySeries = buildMonthlyVelocitySeries(
+  const monthlyRealVelocityBase = computeTrailingRealMonthlyVelocity(
     sortedSnaps,
     accounts,
     baseCurrency,
-    latestRates
+    latestRates,
+    { todayDate, lookbackDays: 183 }
   );
-  const recentMonths = monthlySeries.slice(-6);
-
-  let monthlyRealVelocityBase = 0;
-  if (recentMonths.length > 0) {
-    monthlyRealVelocityBase =
-      recentMonths.reduce((acc, m) => acc + m.realGrowth, 0) / recentMonths.length;
-  } else if (sortedSnaps.length >= 2) {
-    const first = sortedSnaps[0];
-    const last = sortedSnaps[sortedSnaps.length - 1];
-    const days = Math.max(1, diffCalendarDays(first.date, last.date));
-    const firstNW = computeSnapshotValuation(first, accounts, baseCurrency, latestRates).netWorth;
-    monthlyRealVelocityBase = ((currentNetWorthBase - firstNW) / days) * 30.44;
-  }
 
   const orderedMilestones = [...milestones].sort((a, b) => a.sortOrder - b.sortOrder);
 

@@ -10,7 +10,7 @@ import {
 } from 'recharts';
 import { Layers } from 'lucide-react';
 import { formatMoney } from '@shared/fx';
-import { CATEGORY_COLORS } from '@shared/pko';
+import { CATEGORY_COLORS, getEffectiveTxDate } from '@shared/pko';
 import { computeCategoryStackedMonthlySeries } from '@shared/spendingIntelligence';
 import type { Currency, ExpenseCategory, PkoTransaction } from '@shared/schemas';
 import { useWealth } from '../../context/WealthContext';
@@ -43,7 +43,7 @@ export function CashflowAndStackedCard({
   // otherwise use allTransactions (last 12 non-empty months) so month-over-month category evolution is always visible!
   const stackedSourceTxs = useMemo(() => {
     const distinctPeriodMonths = new Set(
-      periodTransactions.map((t) => t.bookingDate.slice(0, 7))
+      periodTransactions.map((t) => getEffectiveTxDate(t).slice(0, 7))
     );
     return distinctPeriodMonths.size >= 2 ? periodTransactions : allTransactions;
   }, [allTransactions, periodTransactions]);

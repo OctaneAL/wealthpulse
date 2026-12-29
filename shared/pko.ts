@@ -328,6 +328,35 @@ export function resolveEarlierPurchaseDate(
   return null;
 }
 
+export type ExpenseDateBasis = 'purchase' | 'booking';
+
+export interface TxDateFields {
+  bookingDate: string;
+  valueDate?: string | null;
+  rawRemittance?: string | null;
+}
+
+/**
+ * Resolves a transaction's effective analytics date:
+ * - `'purchase'` (default): returns actual card-swipe / ATM / BLIK execution date when 1..30d earlier than settlement,
+ *   eliminating weekend card-settlement lag; falls back to `bookingDate`.
+ * - `'booking'`: returns strict bank ledger settlement `bookingDate`.
+ */
+export function getEffectiveTxDate(
+  tx: TxDateFields,
+  dateBasis: ExpenseDateBasis = 'purchase'
+): string {
+  if (dateBasis === 'purchase') {
+    const earlier = resolveEarlierPurchaseDate({
+      bookingDate: tx.bookingDate,
+      valueDate: tx.valueDate ?? null,
+      rawRemittance: tx.rawRemittance ?? '',
+    });
+    if (earlier) return earlier;
+  }
+  return tx.bookingDate;
+}
+
 /**
  * Matches a transaction against user-defined substring rules (`pko_category_rules`).
  * Longest (most specific) matchPattern takes precedence on ties.
@@ -567,8 +596,6 @@ export type ExpenseTimelineMode =
   | 'all'
   | 'custom';
 
-export type ExpenseTimelineGranularity = 'month' | 'quarter' | 'year';
-
 const SHORT_MONTH_NAMES = [
   'Jan',
   'Feb',
@@ -658,10 +685,11 @@ function formatQuarterLabels(yearStr: string, quarter: 1 | 2 | 3 | 4) {
 
 /**
  * Scans transactions and returns ONLY the calendar months, quarters, and years
- * that actually contain transaction data, sorted chronologically ascending.
+ * that actually contain transaction data under `dateBasis`, sorted chronologically ascending.
  */
 export function extractAvailableExpensePeriods(
-  allTransactions: readonly Pick<PkoTransaction, 'bookingDate'>[]
+  allTransactions: readonly TxDateFields[],
+  dateBasis: ExpenseDateBasis = 'purchase'
 ): AvailableExpensePeriods {
   const monthCounts = new Map<string, number>();
   const quarterCounts = new Map<string, number>();
@@ -671,7 +699,7 @@ export function extractAvailableExpensePeriods(
   let maxDate: string | null = null;
 
   for (const tx of allTransactions) {
-    const d = tx.bookingDate;
+    const d = getEffectiveTxDate(tx, dateBasis);
     if (!isValidDateString(d)) continue;
     if (minDate === null || d < minDate) minDate = d;
     if (maxDate === null || d > maxDate) maxDate = d;
@@ -733,14 +761,16 @@ export function extractAvailableExpensePeriods(
 }
 
 function maxDateInWindow(
-  allTransactions: readonly Pick<PkoTransaction, 'bookingDate'>[],
+  allTransactions: readonly TxDateFields[],
   from: string,
-  to: string
+  to: string,
+  dateBasis: ExpenseDateBasis = 'purchase'
 ): string | null {
   let max: string | null = null;
   for (const tx of allTransactions) {
-    if (tx.bookingDate >= from && tx.bookingDate <= to) {
-      if (max === null || tx.bookingDate > max) max = tx.bookingDate;
+    const d = getEffectiveTxDate(tx, dateBasis);
+    if (d >= from && d <= to) {
+      if (max === null || d > max) max = d;
     }
   }
   return max;
@@ -754,13 +784,14 @@ export function computeExpenseTimelineWindow(
   mode: ExpenseTimelineMode,
   selectedKey: string | null,
   todayStr: string,
-  allTransactions: readonly Pick<PkoTransaction, 'bookingDate'>[],
+  allTransactions: readonly TxDateFields[],
   customFrom?: string | null,
-  customTo?: string | null
+  customTo?: string | null,
+  dateBasis: ExpenseDateBasis = 'purchase'
 ): ExpensePeriodWindow {
   const { year: todayYear, month: todayMonth } = parseDateParts(todayStr);
   const todayYearStr = String(todayYear).padStart(4, '0');
-  const available = extractAvailableExpensePeriods(allTransactions);
+  const available = extractAvailableExpensePeriods(allTransactions, dateBasis);
 
   if (mode === 'all') {
     if (!available.minDate || !available.maxDate) {
@@ -804,7 +835,7 @@ export function computeExpenseTimelineWindow(
     const monthStart = `${yStr}-${mStr}-01`;
     const monthEndFull = lastDayOfMonth(y, m);
     const isCurrentInProgress = todayStr >= monthStart && todayStr < monthEndFull;
-    const latestTx = maxDateInWindow(allTransactions, monthStart, monthEndFull);
+    const latestTx = maxDateInWindow(allTransactions, monthStart, monthEndFull, dateBasis);
     const dateTo = isCurrentInProgress
       ? latestTx && latestTx > todayStr
         ? latestTx
@@ -858,7 +889,7 @@ export function computeExpenseTimelineWindow(
     const qStart = `${yStr}-${String(startMonth).padStart(2, '0')}-01`;
     const qEndFull = lastDayOfMonth(y, endMonth);
     const isCurrentInProgress = todayStr >= qStart && todayStr < qEndFull;
-    const latestTx = maxDateInWindow(allTransactions, qStart, qEndFull);
+    const latestTx = maxDateInWindow(allTransactions, qStart, qEndFull, dateBasis);
     const dateTo = isCurrentInProgress
       ? latestTx && latestTx > todayStr
         ? latestTx
@@ -907,7 +938,7 @@ export function computeExpenseTimelineWindow(
     const yStart = `${activeKey}-01-01`;
     const yEndFull = `${activeKey}-12-31`;
     const isCurrentInProgress = todayStr >= yStart && todayStr < yEndFull;
-    const latestTx = maxDateInWindow(allTransactions, yStart, yEndFull);
+    const latestTx = maxDateInWindow(allTransactions, yStart, yEndFull, dateBasis);
     const dateTo = isCurrentInProgress
       ? latestTx && latestTx > todayStr
         ? latestTx
@@ -953,7 +984,7 @@ export function computeExpenseTimelineWindow(
     const y = Number(targetYearStr);
     const yStart = `${targetYearStr}-01-01`;
     const yEndFull = `${targetYearStr}-12-31`;
-    const latestTx = maxDateInWindow(allTransactions, yStart, yEndFull);
+    const latestTx = maxDateInWindow(allTransactions, yStart, yEndFull, dateBasis);
     const dateTo =
       targetYearStr === todayYearStr
         ? latestTx && latestTx > todayStr
@@ -1010,119 +1041,16 @@ export function computeExpenseTimelineWindow(
   };
 }
 
-export interface ExpenseTimelineBucket {
-  key: string; // '2026-12' | '2026-Q4' | '2026'
-  label: string; // 'Dec 2026' | 'Q4 2026' | '2026'
-  shortLabel: string; // "Dec '26" | "Q4 '26" | '2026'
-  grossSpending: number;
-  offsetTotal: number;
-  realNetSpending: number;
-  realIncome: number;
-  netCashflow: number;
-  txCount: number;
-}
-
-/**
- * Aggregates transactions into chronological Month, Quarter, or Year buckets,
- * returning ONLY buckets that actually have data (never empty months/years).
- */
-export function computeExpenseTimelineBuckets(
-  allTransactions: readonly Pick<
-    PkoTransaction,
-    'bookingDate' | 'amount' | 'direction' | 'isExcluded'
-  >[],
-  granularity: ExpenseTimelineGranularity
-): ExpenseTimelineBucket[] {
-  const buckets = new Map<
-    string,
-    {
-      label: string;
-      shortLabel: string;
-      gross: number;
-      offset: number;
-      income: number;
-      txCount: number;
-    }
-  >();
-
-  for (const tx of allTransactions) {
-    const d = tx.bookingDate;
-    if (!isValidDateString(d)) continue;
-
-    const yearStr = d.slice(0, 4);
-    const monthNum = Number(d.slice(5, 7));
-
-    let key: string;
-    let label: string;
-    let shortLabel: string;
-
-    if (granularity === 'month') {
-      key = d.slice(0, 7);
-      const fmt = formatMonthLabels(yearStr, monthNum);
-      label = fmt.label;
-      shortLabel = fmt.shortLabel;
-    } else if (granularity === 'quarter') {
-      const q = (Math.floor((monthNum - 1) / 3) + 1) as 1 | 2 | 3 | 4;
-      key = `${yearStr}-Q${q}`;
-      const fmt = formatQuarterLabels(yearStr, q);
-      label = fmt.label;
-      shortLabel = fmt.shortLabel;
-    } else {
-      key = yearStr;
-      label = yearStr;
-      shortLabel = yearStr;
-    }
-
-    let entry = buckets.get(key);
-    if (!entry) {
-      entry = { label, shortLabel, gross: 0, offset: 0, income: 0, txCount: 0 };
-      buckets.set(key, entry);
-    }
-
-    entry.txCount++;
-    if (tx.isExcluded || tx.direction === 'transfer') continue;
-
-    const amt = Math.abs(Number(tx.amount) || 0);
-    if (tx.direction === 'expense') {
-      entry.gross += amt;
-    } else if (tx.direction === 'offset') {
-      entry.offset += amt;
-    } else if (tx.direction === 'income') {
-      entry.income += amt;
-    }
-  }
-
-  return Array.from(buckets.entries())
-    .sort((a, b) => a[0].localeCompare(b[0]))
-    .map(([key, b]) => {
-      const grossSpending = Number(b.gross.toFixed(2));
-      const offsetTotal = Number(b.offset.toFixed(2));
-      const realNetSpending = Number((grossSpending - offsetTotal).toFixed(2));
-      const realIncome = Number(b.income.toFixed(2));
-      const netCashflow = Number((realIncome - realNetSpending).toFixed(2));
-
-      return {
-        key,
-        label: b.label,
-        shortLabel: b.shortLabel,
-        grossSpending,
-        offsetTotal,
-        realNetSpending,
-        realIncome,
-        netCashflow,
-        txCount: b.txCount,
-      };
-    });
-}
-
-export function filterTransactionsByDateRange<T extends Pick<PkoTransaction, 'bookingDate'>>(
+export function filterTransactionsByDateRange<T extends TxDateFields>(
   transactions: readonly T[],
   dateFrom: string | null,
-  dateTo: string | null
+  dateTo: string | null,
+  dateBasis: ExpenseDateBasis = 'purchase'
 ): T[] {
   return transactions.filter((tx) => {
-    if (dateFrom && tx.bookingDate < dateFrom) return false;
-    if (dateTo && tx.bookingDate > dateTo) return false;
+    const d = getEffectiveTxDate(tx, dateBasis);
+    if (dateFrom && d < dateFrom) return false;
+    if (dateTo && d > dateTo) return false;
     return true;
   });
 }
@@ -1134,6 +1062,7 @@ export interface ExpenseCashflowKpis {
   dailyBurnRate: number;
   spendingDeltaPct: number | null;
   prevRealNetSpending: number | null;
+  isPrevPeriodIncomplete: boolean;
   realIncome: number;
   netCashflow: number;
   savingsRatePct: number | null;
@@ -1210,7 +1139,11 @@ export function computeExpenseCashflowKpis(
   prevPeriodTransactions?: readonly Pick<
     PkoTransaction,
     'amount' | 'direction' | 'isExcluded'
-  >[] | null
+  >[] | null,
+  options?: {
+    prevDateFrom?: string | null;
+    minAvailableDate?: string | null;
+  }
 ): ExpenseCashflowKpis {
   const curr = sumPeriodNetSpending(periodTransactions);
   const safeDays = Math.max(1, daysInPeriod);
@@ -1221,13 +1154,21 @@ export function computeExpenseCashflowKpis(
       ? Number((((curr.realIncome - curr.realNetSpending) / curr.realIncome) * 100).toFixed(1))
       : null;
 
+  const isPrevPeriodIncomplete = Boolean(
+    options?.prevDateFrom &&
+      options?.minAvailableDate &&
+      isValidDateString(options.prevDateFrom) &&
+      isValidDateString(options.minAvailableDate) &&
+      diffCalendarDays(options.prevDateFrom, options.minAvailableDate) > 5
+  );
+
   let prevRealNetSpending: number | null = null;
   let spendingDeltaPct: number | null = null;
 
   if (prevPeriodTransactions && prevPeriodTransactions.length > 0) {
     const prev = sumPeriodNetSpending(prevPeriodTransactions);
     prevRealNetSpending = prev.realNetSpending;
-    if (Math.abs(prev.realNetSpending) > 0.005) {
+    if (!isPrevPeriodIncomplete && Math.abs(prev.realNetSpending) > 0.005) {
       spendingDeltaPct = Number(
         (
           ((curr.realNetSpending - prev.realNetSpending) / Math.abs(prev.realNetSpending)) *
@@ -1244,6 +1185,7 @@ export function computeExpenseCashflowKpis(
     dailyBurnRate,
     spendingDeltaPct,
     prevRealNetSpending,
+    isPrevPeriodIncomplete,
     realIncome: curr.realIncome,
     netCashflow,
     savingsRatePct,

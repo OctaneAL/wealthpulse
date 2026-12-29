@@ -43,6 +43,7 @@ import {
   deriveModePresetChanges,
   extractAvailableExpensePeriods,
   filterTransactionsByDateRange,
+  getEffectiveTxDate,
   groupTransactionsByMerchant,
   isPaymentGatewayName,
   isTransactionNeedsReview,
@@ -361,9 +362,10 @@ export function ExpensesPage() {
       return focusMonthOverride;
     }
     if (periodTransactions.length > 0) {
-      let maxDate = periodTransactions[0].bookingDate;
+      let maxDate = getEffectiveTxDate(periodTransactions[0]);
       for (const tx of periodTransactions) {
-        if (tx.bookingDate > maxDate) maxDate = tx.bookingDate;
+        const d = getEffectiveTxDate(tx);
+        if (d > maxDate) maxDate = d;
       }
       return maxDate.slice(0, 7);
     }
@@ -433,9 +435,21 @@ export function ExpensesPage() {
       computeExpenseCashflowKpis(
         periodTransactions,
         periodWindow.daysInPeriod,
-        prevPeriodTransactions
+        prevPeriodTransactions,
+        {
+          prevDateFrom: periodWindow.prevDateFrom,
+          minAvailableDate:
+            pkoStatus?.lastSyncedDateFrom ?? availablePeriods.minDate,
+        }
       ),
-    [periodTransactions, periodWindow.daysInPeriod, prevPeriodTransactions]
+    [
+      availablePeriods.minDate,
+      periodTransactions,
+      periodWindow.daysInPeriod,
+      periodWindow.prevDateFrom,
+      pkoStatus?.lastSyncedDateFrom,
+      prevPeriodTransactions,
+    ]
   );
 
   const categoryBreakdownPln = useMemo(
@@ -499,7 +513,7 @@ export function ExpensesPage() {
     const q = searchQuery.trim().toLowerCase();
 
     return periodTransactions.filter((tx) => {
-      if (selectedDateFilter && tx.bookingDate !== selectedDateFilter) {
+      if (selectedDateFilter && getEffectiveTxDate(tx) !== selectedDateFilter) {
         return false;
       }
 

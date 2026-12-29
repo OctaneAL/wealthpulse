@@ -5,7 +5,7 @@ import { fileURLToPath } from 'node:url';
 import express, { type NextFunction, type Request, type Response } from 'express';
 import { eq, inArray } from 'drizzle-orm';
 import { ZodError } from 'zod';
-import { computeSnapshotValuation, convertCurrency } from '../../shared/fx';
+import { computeSnapshotValuation } from '../../shared/fx';
 import {
   CreateAccountInputSchema,
   CreateDebtInputSchema,
@@ -346,10 +346,9 @@ export function createApp({
 
     const todayWarsaw = getWarsawToday();
 
-    const [settings, accountList, activeDebts, existingSnap] = await Promise.all([
+    const [settings, accountList, existingSnap] = await Promise.all([
       ensureUserSettings(db),
       listAccounts(db),
-      listDebts(db),
       getSnapshotById(db, snapDate),
     ]);
 
@@ -369,13 +368,10 @@ export function createApp({
       fxRatesToStore = fxQuote.rates;
     }
 
-    const debtsTotalBase = activeDebts
-      .filter((d) => d.status === 'active')
-      .reduce(
-        (sum, d) =>
-          sum + convertCurrency(d.amount, d.currency, settings.baseCurrency, fxRatesToStore),
-        0
-      );
+    const preservedDebtsTotalBase =
+      existingSnap && existingSnap.debtsTotalBase !== null
+        ? existingSnap.debtsTotalBase.toFixed(2)
+        : null;
 
     const normalizedNote =
       input.note !== undefined
@@ -391,7 +387,7 @@ export function createApp({
           id: snapDate,
           date: snapDate,
           note: normalizedNote,
-          debtsTotalBase: debtsTotalBase.toFixed(2),
+          debtsTotalBase: preservedDebtsTotalBase,
           baseCurrency: settings.baseCurrency,
           fxRates: fxRatesToStore,
         })
@@ -400,7 +396,7 @@ export function createApp({
           set: {
             date: snapDate,
             note: normalizedNote,
-            debtsTotalBase: debtsTotalBase.toFixed(2),
+            debtsTotalBase: preservedDebtsTotalBase,
             baseCurrency: settings.baseCurrency,
             fxRates: fxRatesToStore,
           },

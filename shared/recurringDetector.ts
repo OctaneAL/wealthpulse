@@ -1,16 +1,27 @@
 import { addDaysToDateString, diffCalendarDays, isValidDateString } from './dates';
-import { isPaymentGatewayName } from './pko';
+import {
+  getEffectiveTxDate,
+  isPaymentGatewayName,
+  type ExpenseDateBasis,
+  type TxDateFields,
+} from './pko';
 import type { ExpenseCategory, PkoTransaction } from './schemas';
+
+export type RecurringCadence = 'weekly' | 'monthly' | 'quarterly' | 'annual';
 
 export type RecurringDetectionReason =
   | 'manual_flag'
   | 'subscription_category'
-  | 'monthly_cadence';
+  | 'monthly_cadence'
+  | 'quarterly_cadence'
+  | 'annual_cadence'
+  | 'weekly_cadence';
 
 export interface DetectedRecurringItem {
   merchantKey: string;
   merchantName: string;
   category: ExpenseCategory;
+  cadence: RecurringCadence;
   avgMonthlyAmountPln: number;
   lastAmountPln: number;
   lastChargedDate: string;
@@ -51,7 +62,19 @@ export interface RecurringIntelligenceResult {
   topMerchants: TopMerchantItem[];
 }
 
-function normalizeMerchantKey(name: string): string {
+export type RecurringInputTransaction = Pick<
+  PkoTransaction,
+  | 'bookingDate'
+  | 'amount'
+  | 'direction'
+  | 'category'
+  | 'merchantName'
+  | 'isExcluded'
+  | 'isRecurring'
+> &
+  Partial<Pick<PkoTransaction, 'valueDate' | 'rawRemittance'>>;
+
+export function normalizeMerchantKey(name: string): string {
   return name.trim().toLowerCase().replace(/\s+/g, ' ');
 }
 
@@ -66,20 +89,59 @@ function median(values: readonly number[]): number {
 
 /**
  * Collapses same-day charges for the same merchant into one daily charge event
- * so double-swipes on the same day don't distort monthly cadence detection.
+ * so double-swipes on the same day don't distort cadence detection.
  */
-function collapseByBookingDate(
-  txs: readonly Pick<PkoTransaction, 'bookingDate' | 'amount'>[]
+function collapseByEffectiveDate(
+  txs: readonly (TxDateFields & Pick<PkoTransaction, 'amount'>)[],
+  dateBasis: ExpenseDateBasis
 ): Array<{ date: string; amount: number }> {
   const byDate = new Map<string, number>();
   for (const tx of txs) {
-    if (!isValidDateString(tx.bookingDate)) continue;
-    const prev = byDate.get(tx.bookingDate) ?? 0;
-    byDate.set(tx.bookingDate, prev + Math.abs(Number(tx.amount) || 0));
+    const effDate = getEffectiveTxDate(tx, dateBasis);
+    if (!isValidDateString(effDate)) continue;
+    const prev = byDate.get(effDate) ?? 0;
+    byDate.set(effDate, prev + Math.abs(Number(tx.amount) || 0));
   }
   return Array.from(byDate.entries())
     .sort((a, b) => a[0].localeCompare(b[0]))
     .map(([date, amount]) => ({ date, amount: Number(amount.toFixed(2)) }));
+}
+
+function computeNormalizedMonthlyEquivalent(
+  avgEventAmt: number,
+  cadence: RecurringCadence,
+  avgCycleDays: number
+): number {
+  if (cadence === 'annual') {
+    return Number((avgEventAmt / 12).toFixed(2));
+  }
+  if (cadence === 'quarterly') {
+    return Number((avgEventAmt / 3).toFixed(2));
+  }
+  if (cadence === 'weekly') {
+    const safeCycle = Math.max(5, avgCycleDays);
+    return Number((avgEventAmt * (30.4375 / safeCycle)).toFixed(2));
+  }
+  // Monthly recurring bill (12 charges/year)
+  return Number(avgEventAmt.toFixed(2));
+}
+
+function getFreshnessWindowDays(cadence: RecurringCadence): number {
+  if (cadence === 'annual') return 400;
+  if (cadence === 'quarterly') return 120;
+  if (cadence === 'weekly') return 21;
+  return 65;
+}
+
+function addOneCalendarMonthClamped(dateStr: string): string {
+  const year = Number(dateStr.slice(0, 4));
+  const month = Number(dateStr.slice(5, 7));
+  const day = Number(dateStr.slice(8, 10));
+  const nextYear = month >= 12 ? year + 1 : year;
+  const nextMonth = month >= 12 ? 1 : month + 1;
+  const maxDayInNext = new Date(Date.UTC(nextYear, nextMonth, 0, 12, 0, 0)).getUTCDate();
+  const clampedDay = Math.min(day, maxDayInNext);
+  return `${String(nextYear).padStart(4, '0')}-${String(nextMonth).padStart(2, '0')}-${String(clampedDay).padStart(2, '0')}`;
 }
 
 /**
@@ -87,61 +149,42 @@ function collapseByBookingDate(
  * Fixed Monthly Baseline vs Discretionary Spend + Top Merchants for `periodTransactions`.
  *
  * Qualification criteria:
- * 1. Explicit `tx.isRecurring === true`
- * 2. Dominant category === `'Subscriptions & Digital'` (excluding generic payment gateways)
- * 3. Monthly cadence heuristic: 2+ occurrences with ~23–38 day spacing between adjacent charges,
- *    <= 2 charges per calendar month (guards against frequent grocery/coffee shops), and similar amounts
- *    (relative spread <= 25% or absolute spread <= 15 PLN).
+ * 1. Explicit `tx.isRecurring === true` (infers weekly/monthly/quarterly/annual cycle when 2+ events exist)
+ * 2. Multi-cadence detection (`monthly` ~23-38d, `quarterly` ~78-105d, `annual` ~345-385d, `weekly` ~6-8d with 3+ events)
+ *    with amount consistency guards
+ * 3. Dominant category === `'Subscriptions & Digital'` (excluding generic payment gateways) ONLY when
+ *    2+ occurrences also exhibit subscription-consistent spacing (>=20d, <=2/month) and amount similarity (<=35% or <=20 PLN),
+ *    preventing random one-off digital store purchases (Steam/Apple/PlayStation) from inflating fixed baseline.
  */
 export function analyzeRecurringAndMerchants(
-  allTransactions: readonly Pick<
-    PkoTransaction,
-    | 'bookingDate'
-    | 'amount'
-    | 'direction'
-    | 'category'
-    | 'merchantName'
-    | 'isExcluded'
-    | 'isRecurring'
-  >[],
-  periodTransactions: readonly Pick<
-    PkoTransaction,
-    | 'bookingDate'
-    | 'amount'
-    | 'direction'
-    | 'category'
-    | 'merchantName'
-    | 'isExcluded'
-    | 'isRecurring'
-  >[],
-  referenceTodayStr?: string
+  allTransactions: readonly RecurringInputTransaction[],
+  periodTransactions: readonly RecurringInputTransaction[],
+  referenceTodayStr?: string,
+  options?: { dateBasis?: ExpenseDateBasis }
 ): RecurringIntelligenceResult {
-  // Determine latest reference date in ledger for "active subscription" freshness (within 65 days)
-  let latestLedgerDate = referenceTodayStr && isValidDateString(referenceTodayStr)
-    ? referenceTodayStr
-    : null;
+  const dateBasis: ExpenseDateBasis = options?.dateBasis ?? 'purchase';
+
+  // Determine latest reference date in ledger for "active subscription" freshness
+  let latestLedgerDate =
+    referenceTodayStr && isValidDateString(referenceTodayStr)
+      ? referenceTodayStr
+      : null;
   for (const tx of allTransactions) {
-    if (isValidDateString(tx.bookingDate)) {
-      if (!latestLedgerDate || tx.bookingDate > latestLedgerDate) {
-        latestLedgerDate = tx.bookingDate;
+    const effDate = getEffectiveTxDate(tx, dateBasis);
+    if (isValidDateString(effDate)) {
+      if (!latestLedgerDate || effDate > latestLedgerDate) {
+        latestLedgerDate = effDate;
       }
     }
   }
 
   // Group all historical non-excluded expenses by normalized merchantName
-  const historyGroups = new Map<
-    string,
-    Array<
-      Pick<
-        PkoTransaction,
-        'bookingDate' | 'amount' | 'category' | 'merchantName' | 'isRecurring'
-      >
-    >
-  >();
+  const historyGroups = new Map<string, RecurringInputTransaction[]>();
 
   for (const tx of allTransactions) {
     if (tx.isExcluded || tx.direction !== 'expense') continue;
-    if (!isValidDateString(tx.bookingDate)) continue;
+    const effDate = getEffectiveTxDate(tx, dateBasis);
+    if (!isValidDateString(effDate)) continue;
     const key = normalizeMerchantKey(tx.merchantName);
     if (!key) continue;
 
@@ -209,7 +252,9 @@ export function analyzeRecurringAndMerchants(
 
   for (const [key, list] of historyGroups.entries()) {
     const sortedAsc = [...list].sort((a, b) =>
-      a.bookingDate.localeCompare(b.bookingDate)
+      getEffectiveTxDate(a, dateBasis).localeCompare(
+        getEffectiveTxDate(b, dateBasis)
+      )
     );
     const latestTx = sortedAsc[sortedAsc.length - 1];
     const displayName = latestTx.merchantName.trim() || key;
@@ -231,7 +276,7 @@ export function analyzeRecurringAndMerchants(
       }
     }
 
-    const dailyEvents = collapseByBookingDate(sortedAsc);
+    const dailyEvents = collapseByEffectiveDate(sortedAsc, dateBasis);
     const intervals: number[] = [];
     for (let i = 1; i < dailyEvents.length; i++) {
       intervals.push(
@@ -247,68 +292,162 @@ export function analyzeRecurringAndMerchants(
     }
     const maxChargesInSingleMonth = Math.max(0, ...perMonthCounts.values());
 
-    // Cadence heuristic: 2+ daily events, median interval ~23..38d, at least one ~23..38d step, similar amounts
-    let matchesMonthlyCadence = false;
+    // Amount similarity across the last up to 4 occurrences
+    const recentEvents = dailyEvents.slice(-4);
+    const recentAmounts = recentEvents.map((e) => e.amount);
+    const avgRecent =
+      recentAmounts.reduce((s, x) => s + x, 0) /
+      Math.max(1, recentAmounts.length);
+    const minAmt = recentAmounts.length > 0 ? Math.min(...recentAmounts) : 0;
+    const maxAmt = recentAmounts.length > 0 ? Math.max(...recentAmounts) : 0;
+    const spread = maxAmt - minAmt;
+    const relSpread = avgRecent > 0 ? spread / avgRecent : 1;
+
+    const medInterval = intervals.length > 0 ? median(intervals) : 0;
+
+    // Discretionary retail categories (supermarkets, restaurants, retail shops) often have 2 visits ~30d apart by pure coincidence;
+    // require >= 3 consistent charges and tight fixed-price similarity (<= 10% or <= 5 PLN) unless manually flagged.
+    const isDiscretionaryRetailCat =
+      dominantCategory === 'Groceries' ||
+      dominantCategory === 'Dining & Coffee' ||
+      dominantCategory === 'Shopping & Gear' ||
+      dominantCategory === 'Entertainment & Travel' ||
+      dominantCategory === 'Other';
+
+    const minEventsForAutoCadence = isDiscretionaryRetailCat ? 3 : 2;
+    const matchesAmountForMonthly = isDiscretionaryRetailCat
+      ? relSpread <= 0.1 || spread <= 5
+      : relSpread <= 0.25 || spread <= 15;
+
+    let detectedCadence: RecurringCadence | null = null;
+    let detectedReason: RecurringDetectionReason | null = null;
     let avgCycleDays = 30;
 
-    if (!isGateway && dailyEvents.length >= 2 && maxChargesInSingleMonth <= 2) {
-      const medInterval = median(intervals);
-      const monthlySteps = intervals.filter((d) => d >= 23 && d <= 38);
+    if (!isGateway && dailyEvents.length >= minEventsForAutoCadence) {
+      // 1. Monthly cadence (~23..38d)
       if (
-        monthlySteps.length >= 1 &&
+        maxChargesInSingleMonth <= 2 &&
         medInterval >= 23 &&
-        medInterval <= 38
+        medInterval <= 38 &&
+        intervals.some((d) => d >= 23 && d <= 38) &&
+        matchesAmountForMonthly
       ) {
-        // Check amount similarity across the last up to 4 occurrences
-        const recentAmounts = dailyEvents.slice(-4).map((e) => e.amount);
-        const avgRecent =
-          recentAmounts.reduce((s, x) => s + x, 0) / recentAmounts.length;
-        const minAmt = Math.min(...recentAmounts);
-        const maxAmt = Math.max(...recentAmounts);
-        const spread = maxAmt - minAmt;
-        const relSpread = avgRecent > 0 ? spread / avgRecent : 1;
-
-        if (relSpread <= 0.25 || spread <= 15) {
-          matchesMonthlyCadence = true;
-          avgCycleDays = Math.round(medInterval);
-        }
+        detectedCadence = 'monthly';
+        detectedReason = 'monthly_cadence';
+        avgCycleDays = Math.round(medInterval);
       }
-    } else if (intervals.length > 0) {
-      const med = median(intervals);
-      if (med >= 20 && med <= 45) {
-        avgCycleDays = Math.round(med);
+      // 2. Quarterly cadence (~78..105d)
+      else if (
+        maxChargesInSingleMonth <= 1 &&
+        medInterval >= 78 &&
+        medInterval <= 105 &&
+        intervals.some((d) => d >= 78 && d <= 105) &&
+        (isDiscretionaryRetailCat ? relSpread <= 0.1 : relSpread <= 0.25 || spread <= 25)
+      ) {
+        detectedCadence = 'quarterly';
+        detectedReason = 'quarterly_cadence';
+        avgCycleDays = Math.round(medInterval);
+      }
+      // 3. Annual cadence (~345..385d)
+      else if (
+        maxChargesInSingleMonth <= 1 &&
+        medInterval >= 345 &&
+        medInterval <= 385 &&
+        intervals.some((d) => d >= 345 && d <= 385) &&
+        (isDiscretionaryRetailCat ? relSpread <= 0.15 : relSpread <= 0.3 || spread <= 40)
+      ) {
+        detectedCadence = 'annual';
+        detectedReason = 'annual_cadence';
+        avgCycleDays = Math.round(medInterval);
+      }
+      // 4. Weekly cadence (~6..8d, requires >= 3 occurrences)
+      else if (
+        dailyEvents.length >= 3 &&
+        medInterval >= 6 &&
+        medInterval <= 8 &&
+        intervals.filter((d) => d >= 5 && d <= 9).length >= 2 &&
+        (isDiscretionaryRetailCat ? relSpread <= 0.1 || spread <= 5 : relSpread <= 0.25 || spread <= 15)
+      ) {
+        detectedCadence = 'weekly';
+        detectedReason = 'weekly_cadence';
+        avgCycleDays = Math.round(medInterval);
       }
     }
 
-    const isSubCategory =
+    // 5. Subscriptions & Digital fallback (allows slightly wider USD/EUR SaaS FX drift up to 35% and 20..45d spacing,
+    //    while rejecting same-week or wildly different one-off game/app purchases)
+    let matchesSubCategory = false;
+    if (
+      !detectedCadence &&
       !isGateway &&
       dominantCategory === 'Subscriptions & Digital' &&
-      dailyEvents.length >= 2;
+      dailyEvents.length >= 2 &&
+      maxChargesInSingleMonth <= 2 &&
+      (relSpread <= 0.35 || spread <= 20)
+    ) {
+      if (medInterval >= 20 && medInterval <= 45) {
+        matchesSubCategory = true;
+        detectedCadence = 'monthly';
+        avgCycleDays = Math.round(medInterval);
+      } else if (medInterval >= 78 && medInterval <= 105) {
+        matchesSubCategory = true;
+        detectedCadence = 'quarterly';
+        avgCycleDays = Math.round(medInterval);
+      } else if (medInterval >= 345 && medInterval <= 385) {
+        matchesSubCategory = true;
+        detectedCadence = 'annual';
+        avgCycleDays = Math.round(medInterval);
+      }
+    }
 
-    if (!hasManualRecurringFlag && !isSubCategory && !matchesMonthlyCadence) {
+    if (!hasManualRecurringFlag && !detectedCadence && !matchesSubCategory) {
       continue;
+    }
+
+    // Resolve cadence & cycle days when qualified via manual flag without auto-cadence match
+    let finalCadence: RecurringCadence = detectedCadence ?? 'monthly';
+    if (!detectedCadence && intervals.length > 0) {
+      if (medInterval >= 345 && medInterval <= 385) {
+        finalCadence = 'annual';
+        avgCycleDays = Math.round(medInterval);
+      } else if (medInterval >= 78 && medInterval <= 105) {
+        finalCadence = 'quarterly';
+        avgCycleDays = Math.round(medInterval);
+      } else if (medInterval >= 6 && medInterval <= 8 && dailyEvents.length >= 3) {
+        finalCadence = 'weekly';
+        avgCycleDays = Math.round(medInterval);
+      } else if (medInterval >= 20 && medInterval <= 45) {
+        finalCadence = 'monthly';
+        avgCycleDays = Math.round(medInterval);
+      }
     }
 
     const reason: RecurringDetectionReason = hasManualRecurringFlag
       ? 'manual_flag'
-      : matchesMonthlyCadence
-        ? 'monthly_cadence'
-        : 'subscription_category';
+      : detectedReason ?? 'subscription_category';
 
-    // Average monthly cost from recent up to 4 billing events
-    const recentEvents = dailyEvents.slice(-4);
-    const avgEventAmt =
-      recentEvents.reduce((s, e) => s + e.amount, 0) /
-      Math.max(1, recentEvents.length);
-    const avgMonthlyAmountPln = Number(avgEventAmt.toFixed(2));
+    const avgMonthlyAmountPln = computeNormalizedMonthlyEquivalent(
+      avgRecent,
+      finalCadence,
+      avgCycleDays
+    );
     const lastEvent = dailyEvents[dailyEvents.length - 1];
+    const prevEvent =
+      dailyEvents.length >= 2 ? dailyEvents[dailyEvents.length - 2] : null;
     const lastChargedDate = lastEvent.date;
-    const estimatedNextDate = addDaysToDateString(lastChargedDate, avgCycleDays);
+    const sharesFixedMonthlyDom =
+      finalCadence === 'monthly' &&
+      prevEvent !== null &&
+      prevEvent.date.slice(8, 10) === lastChargedDate.slice(8, 10);
+    const estimatedNextDate = sharesFixedMonthlyDom
+      ? addOneCalendarMonthClamped(lastChargedDate)
+      : addDaysToDateString(lastChargedDate, avgCycleDays);
 
     const daysSinceLast = latestLedgerDate
       ? diffCalendarDays(lastChargedDate, latestLedgerDate)
       : 0;
-    const isActiveSubscription = daysSinceLast <= 65;
+    const isActiveSubscription =
+      daysSinceLast <= getFreshnessWindowDays(finalCadence);
 
     const pEntry = periodMerchantMap.get(key);
     const periodNet = pEntry
@@ -319,6 +458,7 @@ export function analyzeRecurringAndMerchants(
       merchantKey: key,
       merchantName: displayName,
       category: dominantCategory,
+      cadence: finalCadence,
       avgMonthlyAmountPln,
       lastAmountPln: lastEvent.amount,
       lastChargedDate,

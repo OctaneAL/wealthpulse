@@ -59,6 +59,7 @@ export function ChartsPage() {
     accounts,
     snapshots,
     milestones,
+    pkoStatus,
     pkoTransactions,
     baseCurrency,
     fx,
@@ -194,8 +195,15 @@ export function ChartsPage() {
   ]);
 
   const monthlyVelocity = useMemo(
-    () => buildMonthlyVelocitySeries(sortedSnapshots, accounts, baseCurrency, fx.rates),
-    [accounts, baseCurrency, fx.rates, sortedSnapshots]
+    () =>
+      buildMonthlyVelocitySeries(
+        sortedSnapshots,
+        accounts,
+        baseCurrency,
+        fx.rates,
+        todayWarsaw
+      ),
+    [accounts, baseCurrency, fx.rates, sortedSnapshots, todayWarsaw]
   );
 
   const latestValuation = useMemo(
@@ -214,8 +222,16 @@ export function ChartsPage() {
         latestRates: fx.rates,
         pkoTransactions,
         todayStr: todayWarsaw,
+        lastSyncAt: pkoStatus?.lastSyncAt,
       }),
-    [baseCurrency, fx.rates, latestValuation?.pillars.liquid, pkoTransactions, todayWarsaw]
+    [
+      baseCurrency,
+      fx.rates,
+      latestValuation?.pillars.liquid,
+      pkoStatus?.lastSyncAt,
+      pkoTransactions,
+      todayWarsaw,
+    ]
   );
 
   const pillarDonutData = useMemo(() => {

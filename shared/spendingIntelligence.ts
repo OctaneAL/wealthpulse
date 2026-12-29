@@ -4,16 +4,25 @@ import {
   diffCalendarDays,
   formatDisplayDate,
   isValidDateString,
+  normalizeToDateString,
 } from './dates';
 import {
   computeFxAttribution,
-  computeSnapshotValuation,
   convertCurrency,
 } from './fx';
-import { extractAvailableExpensePeriods } from './pko';
+import {
+  extractAvailableExpensePeriods,
+  getEffectiveTxDate,
+  type ExpenseDateBasis,
+} from './pko';
+import {
+  analyzeRecurringAndMerchants,
+  normalizeMerchantKey,
+} from './recurringDetector';
 import {
   EXPENSE_CATEGORIES,
   type Account,
+  type CreditDebitIndicator,
   type Currency,
   type ExpenseCategory,
   type FxRates,
@@ -30,7 +39,7 @@ function pad2(n: number): string {
 }
 
 // ============================================================================
-// 1. Monthly Pace ("Burn Curve") Chart Math
+// 1. Monthly Pace ("Burn Curve") Chart Math — Fixed-Bill-Aware & Purchase-Dated
 // ============================================================================
 
 export type BurnLookbackWindow = 3 | 6 | 'all';
@@ -59,6 +68,9 @@ export interface MonthlyBurnCurveResult {
   lookbackWindow: BurnLookbackWindow;
   currentCumulativePln: number;
   projectedEndOfMonthPln: number;
+  fixedPaidPln: number;
+  projectedUpcomingFixedPln: number;
+  discretionaryDailyPacePln: number;
   historicalComparisonAtCutoffPln: number | null;
   historicalEndOfMonthAvgPln: number | null;
   paceDeltaPln: number | null; // negative = below usual spend (good), positive = ahead of usual spend
@@ -67,35 +79,57 @@ export interface MonthlyBurnCurveResult {
   points: BurnCurveDayPoint[];
 }
 
+export type BurnCurveInputTransaction = Pick<
+  PkoTransaction,
+  'bookingDate' | 'amount' | 'direction' | 'isExcluded'
+> &
+  Partial<
+    Pick<
+      PkoTransaction,
+      | 'category'
+      | 'merchantName'
+      | 'isRecurring'
+      | 'valueDate'
+      | 'rawRemittance'
+    >
+  >;
+
+const LUMP_SUM_FIXED_CATEGORIES = new Set<ExpenseCategory>([
+  'Housing & Utilities',
+  'Taxes & Fees',
+]);
+
+const ESSENTIAL_RUNWAY_CATEGORIES = new Set<ExpenseCategory>([
+  'Housing & Utilities',
+  'Groceries',
+  'Health & Fitness',
+  'Taxes & Fees',
+  'Transport & Fuel',
+]);
+
 /**
  * Builds a monotonically non-negative daily net spend array (`1..maxActiveDay`) for a month.
  *
- * Why carry-back normalization is essential:
- * If you pay a 2,000 PLN bill on Day 5 and receive a 1,000 PLN refund or roommate split (`direction === 'offset'`)
- * on Day 26, raw daily subtraction (`expense - offset`) makes Day 26 equal `-1,000 PLN`, causing cumulative
- * spending curves to artificially drop backwards late in the month.
- *
- * By netting same-day offsets first and carrying any excess daily offset (`offset > expense`) proportionally
- * back into prior spend days `1..d-1` (with forward fallback `d+1..maxActiveDay` for pre-reimbursements, floored at 0):
+ * Nets same-day offsets first and carries any excess daily offset (`offset > expense`) proportionally
+ * back into prior spend days `1..d-1` (with forward fallback `d+1..maxActiveDay` for pre-reimbursements):
  * 1. Every day has `daily[d] >= 0`, guaranteeing strictly non-decreasing cumulative Burn Curves.
- * 2. Month-end cumulative spend still equals exact Real Net Spending (`max(0, Gross - Offsets)`).
+ * 2. Month-end cumulative spend equals exact Real Net Spending (`max(0, Gross - Offsets)`).
  */
 function buildMonotonicDailyNetSpendForMonth(
-  txs: readonly Pick<
-    PkoTransaction,
-    'bookingDate' | 'amount' | 'direction' | 'isExcluded'
-  >[],
+  txs: readonly BurnCurveInputTransaction[],
   monthKey: string,
   daysInMonth: number,
-  maxActiveDay: number = daysInMonth
+  maxActiveDay: number = daysInMonth,
+  dateBasis: ExpenseDateBasis = 'purchase'
 ): number[] {
   const gross = new Array<number>(daysInMonth + 1).fill(0);
   const offsets = new Array<number>(daysInMonth + 1).fill(0);
 
   for (const tx of txs) {
     if (tx.isExcluded || tx.direction === 'transfer') continue;
-    if (!tx.bookingDate.startsWith(monthKey)) continue;
-    const day = Number(tx.bookingDate.slice(8, 10));
+    const effDate = getEffectiveTxDate(tx, dateBasis);
+    if (!effDate.startsWith(monthKey)) continue;
+    const day = Number(effDate.slice(8, 10));
     if (!Number.isInteger(day) || day < 1 || day > maxActiveDay) continue;
 
     const amt = Math.abs(Number(tx.amount) || 0);
@@ -154,19 +188,18 @@ function buildMonotonicDailyNetSpendForMonth(
 
 /**
  * Computes the Day 1..31 cumulative "Burn Curve" for `targetMonthKey`,
- * a linear end-of-month projection (when the month is still in progress),
- * and the Rolling Historical Average cumulative curve (`6M` default, or `3M` / `'all'`) by day-of-month.
+ * a Fixed-Bill-Aware end-of-month projection (when the month is still in progress, so Day-2 rent
+ * isn't multiplied 15x across the month), and the Rolling Historical Average cumulative curve.
  */
 export function computeMonthlyBurnCurve(
-  allTransactions: readonly Pick<
-    PkoTransaction,
-    'bookingDate' | 'amount' | 'direction' | 'isExcluded'
-  >[],
+  allTransactions: readonly BurnCurveInputTransaction[],
   targetMonthKey: string,
   todayStr: string,
-  lookbackWindow: BurnLookbackWindow = 6
+  lookbackWindow: BurnLookbackWindow = 6,
+  options?: { dateBasis?: ExpenseDateBasis }
 ): MonthlyBurnCurveResult {
-  const available = extractAvailableExpensePeriods(allTransactions);
+  const dateBasis: ExpenseDateBasis = options?.dateBasis ?? 'purchase';
+  const available = extractAvailableExpensePeriods(allTransactions, dateBasis);
   const year = Number(targetMonthKey.slice(0, 4));
   const month = Number(targetMonthKey.slice(5, 7));
   const daysInMonth = lastDayNumOfMonth(year, month);
@@ -177,8 +210,9 @@ export function computeMonthlyBurnCurve(
   const isInProgressMonth = todayStr >= monthStart && todayStr < monthEnd;
   let maxTxDayInTarget = 0;
   for (const tx of allTransactions) {
-    if (tx.bookingDate.startsWith(targetMonthKey)) {
-      const d = Number(tx.bookingDate.slice(8, 10));
+    const effDate = getEffectiveTxDate(tx, dateBasis);
+    if (effDate.startsWith(targetMonthKey)) {
+      const d = Number(effDate.slice(8, 10));
       if (d > maxTxDayInTarget && d <= daysInMonth) maxTxDayInTarget = d;
     }
   }
@@ -187,12 +221,14 @@ export function computeMonthlyBurnCurve(
   const cutoffDay = isInProgressMonth
     ? Math.min(daysInMonth, Math.max(1, todayDay, maxTxDayInTarget))
     : daysInMonth;
+  const cutoffDateStr = `${targetMonthKey}-${pad2(cutoffDay)}`;
 
   const targetDaily = buildMonotonicDailyNetSpendForMonth(
     allTransactions,
     targetMonthKey,
     daysInMonth,
-    cutoffDay
+    cutoffDay,
+    dateBasis
   );
 
   // Select eligible prior months with data before targetMonthKey
@@ -200,8 +236,7 @@ export function computeMonthlyBurnCurve(
     .filter((m) => m.key < targetMonthKey)
     .map((m) => m.key);
 
-  // If the very earliest month in history was a partial mid-month backfill (started after day 5)
-  // and we have other full prior months, skip that partial first month so day 1..15 avg isn't skewed
+  // Skip partial mid-month initial backfill (started after day 5) when full prior months exist
   if (
     priorMonthOptions.length > 1 &&
     available.minDate &&
@@ -224,7 +259,8 @@ export function computeMonthlyBurnCurve(
       allTransactions,
       mKey,
       pDays,
-      pDays
+      pDays,
+      dateBasis
     );
     const cum = new Array<number>(pDays + 1).fill(0);
     let run = 0;
@@ -245,7 +281,6 @@ export function computeMonthlyBurnCurve(
 
   const currentCumulativePln = actualCumByDay[cutoffDay] ?? 0;
 
-  // Daily burn rate for remaining days projection (account for partial backfill start inside targetMonth if any)
   const firstActiveDayInTarget =
     available.minDate &&
     available.minDate.startsWith(targetMonthKey) &&
@@ -253,20 +288,174 @@ export function computeMonthlyBurnCurve(
       ? Number(available.minDate.slice(8, 10))
       : 1;
   const activeElapsedDays = Math.max(1, cutoffDay - firstActiveDayInTarget + 1);
-  const dailyPacePln = currentCumulativePln / activeElapsedDays;
+
+  // Separate non-repeating monthly fixed bills (recurring subscriptions, rent, taxes) from daily discretionary burn
+  const richHistoryUpToCutoff = allTransactions
+    .filter((tx) => {
+      const d = getEffectiveTxDate(tx, dateBasis);
+      return isValidDateString(d) && d <= cutoffDateStr && Boolean(tx.merchantName);
+    })
+    .map((tx) => ({
+      bookingDate: tx.bookingDate,
+      valueDate: tx.valueDate ?? null,
+      rawRemittance: tx.rawRemittance ?? '',
+      amount: tx.amount,
+      direction: tx.direction,
+      category: tx.category ?? 'Other',
+      merchantName: tx.merchantName ?? '',
+      isExcluded: tx.isExcluded,
+      isRecurring: Boolean(tx.isRecurring),
+    }));
+
+  const recurringAnalysis =
+    richHistoryUpToCutoff.length > 0
+      ? analyzeRecurringAndMerchants(
+          richHistoryUpToCutoff,
+          [],
+          cutoffDateStr,
+          { dateBasis }
+        )
+      : null;
+
+  const activeNonWeeklyRecurring = (recurringAnalysis?.recurringItems ?? []).filter(
+    (r) => r.isActiveSubscription && r.cadence !== 'weekly'
+  );
+  const activeFixedMerchantKeys = new Set(
+    activeNonWeeklyRecurring.map((r) => r.merchantKey)
+  );
+
+  const isFixedObligationTx = (tx: BurnCurveInputTransaction): boolean => {
+    if (tx.isRecurring) return true;
+    if (tx.merchantName) {
+      const key = normalizeMerchantKey(tx.merchantName);
+      if (key && activeFixedMerchantKeys.has(key)) return true;
+    }
+    const amt = Math.abs(Number(tx.amount) || 0);
+    if (tx.category && LUMP_SUM_FIXED_CATEGORIES.has(tx.category) && amt >= 500) {
+      return true;
+    }
+    return false;
+  };
+
+  let fixedGrossTarget = 0;
+  let fixedOffsetTarget = 0;
+  const paidMerchantsInTarget = new Set<string>();
+
+  for (const tx of allTransactions) {
+    if (tx.isExcluded || tx.direction === 'transfer') continue;
+    const effDate = getEffectiveTxDate(tx, dateBasis);
+    if (!effDate.startsWith(targetMonthKey)) continue;
+    const d = Number(effDate.slice(8, 10));
+    if (!Number.isInteger(d) || d < 1 || d > cutoffDay) continue;
+
+    const amt = Math.abs(Number(tx.amount) || 0);
+    if (tx.direction === 'expense') {
+      if (tx.merchantName) {
+        const key = normalizeMerchantKey(tx.merchantName);
+        if (key) paidMerchantsInTarget.add(key);
+      }
+      if (isFixedObligationTx(tx)) {
+        fixedGrossTarget += amt;
+      }
+    } else if (tx.direction === 'offset') {
+      const matchesFixedMerchant =
+        Boolean(tx.merchantName) &&
+        activeFixedMerchantKeys.has(normalizeMerchantKey(tx.merchantName!));
+      const matchesFixedCat =
+        Boolean(tx.category) &&
+        LUMP_SUM_FIXED_CATEGORIES.has(tx.category!) &&
+        fixedGrossTarget > 0;
+      if (tx.isRecurring || matchesFixedMerchant || matchesFixedCat) {
+        fixedOffsetTarget += amt;
+      }
+    }
+  }
+
+  const fixedPaidPln = Math.min(
+    currentCumulativePln,
+    Math.max(0, Number((fixedGrossTarget - fixedOffsetTarget).toFixed(2)))
+  );
+  const discretionaryPaidPln = Math.max(
+    0,
+    Number((currentCumulativePln - fixedPaidPln).toFixed(2))
+  );
+
+  // Schedule unpaid active monthly recurring charges expected after cutoffDay
+  const upcomingFixedByDay = new Array<number>(daysInMonth + 1).fill(0);
+  let projectedUpcomingFixedPln = 0;
+
+  if (isInProgressMonth && cutoffDay < daysInMonth) {
+    for (const rec of activeNonWeeklyRecurring) {
+      if (rec.cadence !== 'monthly') continue;
+      if (paidMerchantsInTarget.has(rec.merchantKey)) continue;
+      if (rec.estimatedNextDate > monthEnd) continue;
+
+      const rawDom = rec.estimatedNextDate.startsWith(targetMonthKey)
+        ? Number(rec.estimatedNextDate.slice(8, 10))
+        : Number(rec.lastChargedDate.slice(8, 10));
+      const expectedDom = Math.min(daysInMonth, Math.max(1, rawDom));
+
+      if (expectedDom > cutoffDay) {
+        upcomingFixedByDay[expectedDom] += rec.avgMonthlyAmountPln;
+        projectedUpcomingFixedPln += rec.avgMonthlyAmountPln;
+      }
+    }
+  }
+  projectedUpcomingFixedPln = Number(projectedUpcomingFixedPln.toFixed(2));
+
+  // Discretionary daily burn pace (shrink gently toward prior-months discretionary pace on Days 1..6 when lump-sum rent hit early)
+  const observedDiscPace = discretionaryPaidPln / activeElapsedDays;
+  let discretionaryDailyPacePln = observedDiscPace;
+
+  if (
+    isInProgressMonth &&
+    fixedPaidPln > 0 &&
+    priorMonthsUsed.length > 0 &&
+    activeElapsedDays < 7
+  ) {
+    const priorSet = new Set(priorMonthsUsed);
+    let priorDiscGross = 0;
+    let priorDiscOffset = 0;
+    for (const tx of allTransactions) {
+      if (tx.isExcluded || tx.direction === 'transfer') continue;
+      const effDate = getEffectiveTxDate(tx, dateBasis);
+      const mKey = effDate.slice(0, 7);
+      if (!priorSet.has(mKey)) continue;
+      if (isFixedObligationTx(tx)) continue;
+
+      const amt = Math.abs(Number(tx.amount) || 0);
+      if (tx.direction === 'expense') priorDiscGross += amt;
+      else if (tx.direction === 'offset') priorDiscOffset += amt;
+    }
+    const priorTotalDays = priorMonthsUsed.reduce((sum, mKey) => {
+      const py = Number(mKey.slice(0, 4));
+      const pm = Number(mKey.slice(5, 7));
+      return sum + lastDayNumOfMonth(py, pm);
+    }, 0);
+    if (priorTotalDays > 0) {
+      const histDiscPace = Math.max(0, priorDiscGross - priorDiscOffset) / priorTotalDays;
+      const weightObs = activeElapsedDays / 7;
+      discretionaryDailyPacePln =
+        weightObs * observedDiscPace + (1 - weightObs) * histDiscPace;
+    }
+  }
+
+  const projectedByDay = new Array<number | null>(daysInMonth + 1).fill(null);
+  if (isInProgressMonth && cutoffDay < daysInMonth) {
+    let runningProj = currentCumulativePln;
+    projectedByDay[cutoffDay] = currentCumulativePln;
+    for (let d = cutoffDay + 1; d <= daysInMonth; d++) {
+      runningProj += discretionaryDailyPacePln + upcomingFixedByDay[d];
+      projectedByDay[d] = Number(runningProj.toFixed(2));
+    }
+  }
 
   const points: BurnCurveDayPoint[] = [];
 
   for (let d = 1; d <= daysInMonth; d++) {
     const date = `${targetMonthKey}-${pad2(d)}`;
     const actualCumulativePln = d <= cutoffDay ? actualCumByDay[d] : null;
-
-    let projectedCumulativePln: number | null = null;
-    if (isInProgressMonth && cutoffDay < daysInMonth && d >= cutoffDay) {
-      projectedCumulativePln = Number(
-        (currentCumulativePln + dailyPacePln * (d - cutoffDay)).toFixed(2)
-      );
-    }
+    const projectedCumulativePln = projectedByDay[d];
 
     let historicalAvgCumulativePln: number | null = null;
     if (priorCumulativeCurves.length > 0) {
@@ -328,6 +517,9 @@ export function computeMonthlyBurnCurve(
     lookbackWindow,
     currentCumulativePln,
     projectedEndOfMonthPln,
+    fixedPaidPln,
+    projectedUpcomingFixedPln,
+    discretionaryDailyPacePln: Number(discretionaryDailyPacePln.toFixed(2)),
     historicalComparisonAtCutoffPln,
     historicalEndOfMonthAvgPln,
     paceDeltaPln,
@@ -338,133 +530,8 @@ export function computeMonthlyBurnCurve(
 }
 
 // ============================================================================
-// 2. Cashflow Over Time (Daily <= 35d / Monthly > 35d) & Category Stacked Monthly
+// 2. Category Stacked Monthly Series (Reconciled Net Total & Purchase-Dated)
 // ============================================================================
-
-export interface CashflowTrendPoint {
-  key: string; // 'YYYY-MM-DD' or 'YYYY-MM'
-  label: string; // 'Dec 12' or 'Dec 2026'
-  shortLabel: string; // '12 Dec' / "Dec '26"
-  granularity: 'day' | 'month';
-  realIncomePln: number;
-  realNetSpendingPln: number;
-  grossSpendingPln: number;
-  offsetTotalPln: number;
-  netCashflowPln: number;
-  txCount: number;
-}
-
-export function computeAdaptiveCashflowTrend(
-  periodTransactions: readonly Pick<
-    PkoTransaction,
-    'bookingDate' | 'amount' | 'direction' | 'isExcluded'
-  >[],
-  dateFrom: string | null,
-  dateTo: string | null
-): { granularity: 'day' | 'month'; points: CashflowTrendPoint[] } {
-  if (!dateFrom || !dateTo || !isValidDateString(dateFrom) || !isValidDateString(dateTo)) {
-    return { granularity: 'month', points: [] };
-  }
-
-  const spanDays = diffCalendarDays(dateFrom, dateTo) + 1;
-
-  if (spanDays <= 35) {
-    const byDate = new Map<
-      string,
-      { income: number; gross: number; offset: number; txCount: number }
-    >();
-
-    for (let i = 0; i < spanDays; i++) {
-      const d = addDaysToDateString(dateFrom, i);
-      byDate.set(d, { income: 0, gross: 0, offset: 0, txCount: 0 });
-    }
-
-    for (const tx of periodTransactions) {
-      const entry = byDate.get(tx.bookingDate);
-      if (!entry) continue;
-      entry.txCount++;
-      if (tx.isExcluded || tx.direction === 'transfer') continue;
-
-      const amt = Math.abs(Number(tx.amount) || 0);
-      if (tx.direction === 'income') entry.income += amt;
-      else if (tx.direction === 'expense') entry.gross += amt;
-      else if (tx.direction === 'offset') entry.offset += amt;
-    }
-
-    const points: CashflowTrendPoint[] = Array.from(byDate.entries()).map(
-      ([d, b]) => {
-        const realIncomePln = Number(b.income.toFixed(2));
-        const grossSpendingPln = Number(b.gross.toFixed(2));
-        const offsetTotalPln = Number(b.offset.toFixed(2));
-        const realNetSpendingPln = Number(
-          (grossSpendingPln - offsetTotalPln).toFixed(2)
-        );
-        return {
-          key: d,
-          label: formatDisplayDate(d),
-          shortLabel: formatDisplayDate(d, 'short'),
-          granularity: 'day',
-          realIncomePln,
-          realNetSpendingPln,
-          grossSpendingPln,
-          offsetTotalPln,
-          netCashflowPln: Number((realIncomePln - realNetSpendingPln).toFixed(2)),
-          txCount: b.txCount,
-        };
-      }
-    );
-
-    return { granularity: 'day', points };
-  }
-
-  // Monthly buckets for periods > 35 days (only months with data)
-  const byMonth = new Map<
-    string,
-    { income: number; gross: number; offset: number; txCount: number }
-  >();
-
-  for (const tx of periodTransactions) {
-    if (!isValidDateString(tx.bookingDate)) continue;
-    const mKey = tx.bookingDate.slice(0, 7);
-    let entry = byMonth.get(mKey);
-    if (!entry) {
-      entry = { income: 0, gross: 0, offset: 0, txCount: 0 };
-      byMonth.set(mKey, entry);
-    }
-    entry.txCount++;
-    if (tx.isExcluded || tx.direction === 'transfer') continue;
-
-    const amt = Math.abs(Number(tx.amount) || 0);
-    if (tx.direction === 'income') entry.income += amt;
-    else if (tx.direction === 'expense') entry.gross += amt;
-    else if (tx.direction === 'offset') entry.offset += amt;
-  }
-
-  const points: CashflowTrendPoint[] = Array.from(byMonth.entries())
-    .sort((a, b) => a[0].localeCompare(b[0]))
-    .map(([mKey, b]) => {
-      const realIncomePln = Number(b.income.toFixed(2));
-      const grossSpendingPln = Number(b.gross.toFixed(2));
-      const offsetTotalPln = Number(b.offset.toFixed(2));
-      const realNetSpendingPln = Number(
-        (grossSpendingPln - offsetTotalPln).toFixed(2)
-      );
-      return {
-        key: mKey,
-        label: formatDisplayDate(`${mKey}-01`, 'monthYear'),
-        shortLabel: formatDisplayDate(`${mKey}-01`, 'axis'),
-        granularity: 'month',
-        realIncomePln,
-        realNetSpendingPln,
-        grossSpendingPln,
-        offsetTotalPln,
-        netCashflowPln: Number((realIncomePln - realNetSpendingPln).toFixed(2)),
-        txCount: b.txCount,
-      };
-    });
-
-  return { granularity: 'month', points };
-}
 
 export const STACKED_SPENDING_CATEGORIES: ExpenseCategory[] = EXPENSE_CATEGORIES.filter(
   (c) => c !== 'Salary & Income' && c !== 'Internal / Transfer'
@@ -475,28 +542,34 @@ export interface CategoryStackedMonthRow {
   monthLabel: string; // 'Dec 2026'
   shortLabel: string; // 'Dec 26'
   totalNetSpendingPln: number;
+  netCategoryCreditPln: number;
   byCategoryPln: Record<ExpenseCategory, number>;
 }
 
 /**
  * Computes month-over-month net spending broken down by category (netting `offset` splits against their category).
- * Returns only months that contain spending data.
+ * Reconciles `totalNetSpendingPln` with exact month-level `Real Net Spending` even when a single category
+ * has net negative spend (e.g. refunding a prior-month purchase).
  */
 export function computeCategoryStackedMonthlySeries(
-  transactions: readonly Pick<
+  transactions: readonly (Pick<
     PkoTransaction,
     'bookingDate' | 'amount' | 'direction' | 'category' | 'isExcluded'
-  >[]
+  > &
+    Partial<Pick<PkoTransaction, 'valueDate' | 'rawRemittance'>>)[],
+  options?: { dateBasis?: ExpenseDateBasis }
 ): { rows: CategoryStackedMonthRow[]; activeCategories: ExpenseCategory[] } {
+  const dateBasis: ExpenseDateBasis = options?.dateBasis ?? 'purchase';
   const monthBuckets = new Map<string, Map<ExpenseCategory, number>>();
 
   for (const tx of transactions) {
     if (tx.isExcluded || tx.direction === 'transfer' || tx.direction === 'income') {
       continue;
     }
-    if (!isValidDateString(tx.bookingDate)) continue;
+    const effDate = getEffectiveTxDate(tx, dateBasis);
+    if (!isValidDateString(effDate)) continue;
 
-    const mKey = tx.bookingDate.slice(0, 7);
+    const mKey = effDate.slice(0, 7);
     let catMap = monthBuckets.get(mKey);
     if (!catMap) {
       catMap = new Map();
@@ -515,23 +588,33 @@ export function computeCategoryStackedMonthlySeries(
     a[0].localeCompare(b[0])
   )) {
     const byCategoryPln = {} as Record<ExpenseCategory, number>;
-    let totalNet = 0;
+    let positiveSegmentsSum = 0;
+    let rawNetSum = 0;
 
     for (const cat of EXPENSE_CATEGORIES) {
       const raw = catMap.get(cat) ?? 0;
       const clamped = Math.max(0, Number(raw.toFixed(2)));
       byCategoryPln[cat] = clamped;
-      if (STACKED_SPENDING_CATEGORIES.includes(cat) && clamped > 0) {
-        totalNet += clamped;
-        categoryTotals.set(cat, (categoryTotals.get(cat) ?? 0) + clamped);
+      if (STACKED_SPENDING_CATEGORIES.includes(cat)) {
+        rawNetSum += raw;
+        if (clamped > 0) {
+          positiveSegmentsSum += clamped;
+          categoryTotals.set(cat, (categoryTotals.get(cat) ?? 0) + clamped);
+        }
       }
     }
+
+    const totalNetSpendingPln = Number(Math.max(0, rawNetSum).toFixed(2));
+    const netCategoryCreditPln = Number(
+      Math.max(0, positiveSegmentsSum - totalNetSpendingPln).toFixed(2)
+    );
 
     rows.push({
       monthKey: mKey,
       monthLabel: formatDisplayDate(`${mKey}-01`, 'monthYear'),
       shortLabel: formatDisplayDate(`${mKey}-01`, 'axis'),
-      totalNetSpendingPln: Number(totalNet.toFixed(2)),
+      totalNetSpendingPln,
+      netCategoryCreditPln,
       byCategoryPln,
     });
   }
@@ -577,13 +660,16 @@ export interface MonthlySpendHeatmapResult {
 }
 
 export function computeMonthlySpendHeatmap(
-  allTransactions: readonly Pick<
+  allTransactions: readonly (Pick<
     PkoTransaction,
     'bookingDate' | 'amount' | 'direction' | 'isExcluded'
-  >[],
+  > &
+    Partial<Pick<PkoTransaction, 'valueDate' | 'rawRemittance'>>)[],
   monthKey: string,
-  todayStr: string
+  todayStr: string,
+  options?: { dateBasis?: ExpenseDateBasis }
 ): MonthlySpendHeatmapResult {
+  const dateBasis: ExpenseDateBasis = options?.dateBasis ?? 'purchase';
   const year = Number(monthKey.slice(0, 4));
   const month = Number(monthKey.slice(5, 7));
   const daysInMonth = lastDayNumOfMonth(year, month);
@@ -593,16 +679,18 @@ export function computeMonthlySpendHeatmap(
   const globalDailyNet = new Map<string, number>();
 
   for (const tx of allTransactions) {
-    if (!isValidDateString(tx.bookingDate)) continue;
-    if (!minLedgerDate || tx.bookingDate < minLedgerDate) {
-      minLedgerDate = tx.bookingDate;
+    const effDate = getEffectiveTxDate(tx, dateBasis);
+    if (!isValidDateString(effDate)) continue;
+    if (!minLedgerDate || effDate < minLedgerDate) {
+      minLedgerDate = effDate;
     }
     if (tx.isExcluded || tx.direction === 'transfer') continue;
+
     const amt = Math.abs(Number(tx.amount) || 0);
     if (tx.direction === 'expense') {
-      globalDailyNet.set(tx.bookingDate, (globalDailyNet.get(tx.bookingDate) ?? 0) + amt);
+      globalDailyNet.set(effDate, (globalDailyNet.get(effDate) ?? 0) + amt);
     } else if (tx.direction === 'offset') {
-      globalDailyNet.set(tx.bookingDate, (globalDailyNet.get(tx.bookingDate) ?? 0) - amt);
+      globalDailyNet.set(effDate, (globalDailyNet.get(effDate) ?? 0) - amt);
     }
   }
 
@@ -624,10 +712,10 @@ export function computeMonthlySpendHeatmap(
   const typicalDailySpendPln = Math.max(60, Number(historicalMedian.toFixed(2)));
 
   // Gamma-proportioned thresholds around typical active daily spend
-  const t1Minimal = Math.max(25, typicalDailySpendPln * 0.32); // e.g. <= ~25–30 PLN (coffee / ticket)
-  const t2Light = Math.max(65, typicalDailySpendPln * 0.85); // e.g. <= ~75 PLN
-  const t3Moderate = Math.max(135, typicalDailySpendPln * 1.65); // e.g. <= ~150 PLN
-  const t4High = Math.max(270, typicalDailySpendPln * 3.0); // e.g. <= ~270 PLN (> t4 = major spike)
+  const t1Minimal = Math.max(25, typicalDailySpendPln * 0.32);
+  const t2Light = Math.max(65, typicalDailySpendPln * 0.85);
+  const t3Moderate = Math.max(135, typicalDailySpendPln * 1.65);
+  const t4High = Math.max(270, typicalDailySpendPln * 3.0);
 
   const perDay = new Map<
     number,
@@ -638,8 +726,9 @@ export function computeMonthlySpendHeatmap(
   }
 
   for (const tx of allTransactions) {
-    if (!tx.bookingDate.startsWith(monthKey)) continue;
-    const d = Number(tx.bookingDate.slice(8, 10));
+    const effDate = getEffectiveTxDate(tx, dateBasis);
+    if (!effDate.startsWith(monthKey)) continue;
+    const d = Number(effDate.slice(8, 10));
     const bucket = perDay.get(d);
     if (!bucket) continue;
 
@@ -657,7 +746,6 @@ export function computeMonthlySpendHeatmap(
     }
   }
 
-  // First day of month weekday (JS getUTCDay: 0=Sun..6=Sat -> convert to 0=Mon..6=Sun)
   const firstUtcDay = new Date(Date.UTC(year, month - 1, 1, 12, 0, 0)).getUTCDay();
   const leadingEmptyCells = (firstUtcDay + 6) % 7;
 
@@ -731,7 +819,7 @@ export function computeMonthlySpendHeatmap(
 }
 
 // ============================================================================
-// 4. Cross-Wealth Bridge #1: Liquid Runway KPI (Zero DB Coupling)
+// 4. Cross-Wealth Bridge #1: Stale-Sync-Safe Liquid Runway (+ Essential Runway)
 // ============================================================================
 
 export interface LiquidRunwayResult {
@@ -743,25 +831,37 @@ export interface LiquidRunwayResult {
   liquidPillarBase: number;
   avgMonthlyBurnPln: number;
   avgMonthlyBurnBase: number;
+  avgMonthlyEssentialBurnPln: number;
+  avgMonthlyEssentialBurnBase: number;
   runwayMonths: number | null;
+  essentialRunwayMonths: number | null;
   isInfiniteRunway: boolean;
 }
 
 /**
  * Computes Liquid Runway (`Liquid Pillar Total ÷ Trailing Avg Monthly Real Net Spending`)
  * when at least 30 days of PKO expense history exist.
- * Defaults to a 180-day (6-month) trailing window to smooth out irregular quarterly/one-off expenses.
+ * - Caps `windowEnd` at `lastSyncAt` when provided so unsynced weeks never dilute daily burn.
+ * - Also computes `essentialRunwayMonths` based on recurring obligations + core essential categories.
  */
 export function computeLiquidRunway(params: {
   liquidPillarBase: number;
   baseCurrency: Currency;
   latestRates: FxRates;
-  pkoTransactions: readonly Pick<
+  pkoTransactions: readonly (Pick<
     PkoTransaction,
     'bookingDate' | 'amount' | 'direction' | 'isExcluded'
-  >[];
+  > &
+    Partial<
+      Pick<
+        PkoTransaction,
+        'category' | 'isRecurring' | 'valueDate' | 'rawRemittance'
+      >
+    >)[];
   todayStr: string;
+  lastSyncAt?: string | null;
   maxLookbackDays?: number;
+  dateBasis?: ExpenseDateBasis;
 }): LiquidRunwayResult {
   const {
     liquidPillarBase,
@@ -769,16 +869,21 @@ export function computeLiquidRunway(params: {
     latestRates,
     pkoTransactions,
     todayStr,
+    lastSyncAt,
     maxLookbackDays = 180,
+    dateBasis = 'purchase',
   } = params;
 
   let minDate: string | null = null;
   let maxDate: string | null = null;
+  let anyHasCategory = false;
 
   for (const tx of pkoTransactions) {
-    if (!isValidDateString(tx.bookingDate)) continue;
-    if (!minDate || tx.bookingDate < minDate) minDate = tx.bookingDate;
-    if (!maxDate || tx.bookingDate > maxDate) maxDate = tx.bookingDate;
+    const d = getEffectiveTxDate(tx, dateBasis);
+    if (!isValidDateString(d)) continue;
+    if (!minDate || d < minDate) minDate = d;
+    if (!maxDate || d > maxDate) maxDate = d;
+    if (tx.category !== undefined) anyHasCategory = true;
   }
 
   if (!minDate || !maxDate) {
@@ -791,17 +896,32 @@ export function computeLiquidRunway(params: {
       liquidPillarBase,
       avgMonthlyBurnPln: 0,
       avgMonthlyBurnBase: 0,
+      avgMonthlyEssentialBurnPln: 0,
+      avgMonthlyEssentialBurnBase: 0,
       runwayMonths: null,
+      essentialRunwayMonths: null,
       isInfiniteRunway: false,
     };
   }
 
-  // Anchor trailing window end to todayStr if maxDate is within last 30d, else maxDate
-  const daysSinceMax = isValidDateString(todayStr)
-    ? diffCalendarDays(maxDate, todayStr)
+  // When lastSyncAt is known, cap reference date so unsynced offline weeks aren't counted as 0-spend days
+  const parsedSyncDate = lastSyncAt
+    ? normalizeToDateString(lastSyncAt, 'Europe/Warsaw')
+    : null;
+  const rawAnchorToday =
+    parsedSyncDate && isValidDateString(todayStr) && parsedSyncDate < todayStr
+      ? parsedSyncDate
+      : todayStr;
+  const effectiveRefToday =
+    isValidDateString(rawAnchorToday) && rawAnchorToday < maxDate
+      ? maxDate
+      : rawAnchorToday;
+
+  const daysSinceMax = isValidDateString(effectiveRefToday)
+    ? diffCalendarDays(maxDate, effectiveRefToday)
     : 0;
   const windowEnd =
-    daysSinceMax >= 0 && daysSinceMax <= 30 ? todayStr : maxDate;
+    daysSinceMax >= 0 && daysSinceMax <= 30 ? effectiveRefToday : maxDate;
   const historySpanDays = diffCalendarDays(minDate, windowEnd) + 1;
 
   if (historySpanDays < 30) {
@@ -814,7 +934,10 @@ export function computeLiquidRunway(params: {
       liquidPillarBase,
       avgMonthlyBurnPln: 0,
       avgMonthlyBurnBase: 0,
+      avgMonthlyEssentialBurnPln: 0,
+      avgMonthlyEssentialBurnBase: 0,
       runwayMonths: null,
+      essentialRunwayMonths: null,
       isInfiniteRunway: false,
     };
   }
@@ -828,14 +951,27 @@ export function computeLiquidRunway(params: {
 
   let grossExpensePln = 0;
   let offsetPln = 0;
+  let essentialGrossPln = 0;
+  let essentialOffsetPln = 0;
 
   for (const tx of pkoTransactions) {
     if (tx.isExcluded || tx.direction === 'transfer') continue;
-    if (tx.bookingDate < windowStart || tx.bookingDate > windowEnd) continue;
+    const d = getEffectiveTxDate(tx, dateBasis);
+    if (d < windowStart || d > windowEnd) continue;
 
     const amt = Math.abs(Number(tx.amount) || 0);
-    if (tx.direction === 'expense') grossExpensePln += amt;
-    else if (tx.direction === 'offset') offsetPln += amt;
+    const isEssential = anyHasCategory
+      ? Boolean(tx.isRecurring) ||
+        (tx.category !== undefined && ESSENTIAL_RUNWAY_CATEGORIES.has(tx.category))
+      : true;
+
+    if (tx.direction === 'expense') {
+      grossExpensePln += amt;
+      if (isEssential) essentialGrossPln += amt;
+    } else if (tx.direction === 'offset') {
+      offsetPln += amt;
+      if (isEssential) essentialOffsetPln += amt;
+    }
   }
 
   const netSpendPln = grossExpensePln - offsetPln;
@@ -845,6 +981,23 @@ export function computeLiquidRunway(params: {
   const avgMonthlyBurnBase = Number(
     convertCurrency(
       avgMonthlyBurnPln,
+      'PLN',
+      baseCurrency,
+      null,
+      latestRates
+    ).toFixed(2)
+  );
+
+  const essentialNetPln = Math.min(
+    Math.max(0, netSpendPln),
+    Math.max(0, essentialGrossPln - essentialOffsetPln)
+  );
+  const avgMonthlyEssentialBurnPln = Number(
+    ((essentialNetPln / windowDays) * 30.4375).toFixed(2)
+  );
+  const avgMonthlyEssentialBurnBase = Number(
+    convertCurrency(
+      avgMonthlyEssentialBurnPln,
       'PLN',
       baseCurrency,
       null,
@@ -862,14 +1015,20 @@ export function computeLiquidRunway(params: {
       liquidPillarBase: Number(liquidPillarBase.toFixed(2)),
       avgMonthlyBurnPln,
       avgMonthlyBurnBase,
+      avgMonthlyEssentialBurnPln,
+      avgMonthlyEssentialBurnBase,
       runwayMonths: null,
+      essentialRunwayMonths: null,
       isInfiniteRunway: liquidPillarBase > 0,
     };
   }
 
-  const runwayMonths = Number(
-    (Math.max(0, liquidPillarBase) / avgMonthlyBurnBase).toFixed(1)
-  );
+  const clampedLiquid = Math.max(0, liquidPillarBase);
+  const runwayMonths = Number((clampedLiquid / avgMonthlyBurnBase).toFixed(1));
+  const essentialRunwayMonths =
+    avgMonthlyEssentialBurnBase > 0.01
+      ? Number((clampedLiquid / avgMonthlyEssentialBurnBase).toFixed(1))
+      : null;
 
   return {
     hasEnoughHistory: true,
@@ -880,13 +1039,16 @@ export function computeLiquidRunway(params: {
     liquidPillarBase: Number(liquidPillarBase.toFixed(2)),
     avgMonthlyBurnPln,
     avgMonthlyBurnBase,
+    avgMonthlyEssentialBurnPln,
+    avgMonthlyEssentialBurnBase,
     runwayMonths,
+    essentialRunwayMonths,
     isInfiniteRunway: false,
   };
 }
 
 // ============================================================================
-// 5. Cross-Wealth Bridge #2: Wealth ↔ Spending Reconciliation Bridge
+// 5. Cross-Wealth Bridge #2: Exact Snapshot-Interval Wealth ↔ Spending Bridge
 // ============================================================================
 
 export interface WealthSpendingBridgeResult {
@@ -896,10 +1058,16 @@ export interface WealthSpendingBridgeResult {
   unavailableReason: string | null;
   startSnapshotDate: string | null;
   endSnapshotDate: string | null;
+  pkoWindowStart: string | null;
+  pkoWindowEnd: string | null;
   pkoRealIncomeBase: number;
   pkoRealNetSpendingBase: number;
   pkoNetCashflowBase: number;
   pkoNetCashflowPln: number;
+  pkoNetTransfersOutBase: number;
+  pkoAccountSnapshotDeltaBase: number | null;
+  pkoTimingOrHoldDriftBase: number | null;
+  externalAndMarketDeltaBase: number;
   realNetWorthGrowthBase: number;
   fxImpactBase: number;
   totalNetWorthDeltaBase: number;
@@ -909,16 +1077,20 @@ export interface WealthSpendingBridgeResult {
 
 /**
  * Reconciles PKO Net Cashflow (`Real Income - Real Net Spending`) against FX-adjusted
- * Real Net Worth Growth from `snapshots` over a selected/completed calendar month `'YYYY-MM'`.
+ * Real Net Worth Growth from `snapshots` over the EXACT `(startSnap.date, endSnap.date]`
+ * interval bracketing `monthKey`, using accounting settlement `bookingDate`.
  */
 export function computeWealthSpendingBridge(params: {
   monthKey: string;
   snapshots: readonly Snapshot[];
   accounts: readonly Account[];
-  pkoTransactions: readonly Pick<
+  pkoTransactions: readonly (Pick<
     PkoTransaction,
     'bookingDate' | 'amount' | 'direction' | 'isExcluded'
-  >[];
+  > &
+    Partial<
+      Pick<PkoTransaction, 'signedAmount' | 'creditDebitIndicator'>
+    >)[];
   baseCurrency: Currency;
   latestRates: FxRates;
 }): WealthSpendingBridgeResult {
@@ -945,10 +1117,16 @@ export function computeWealthSpendingBridge(params: {
     unavailableReason: reason,
     startSnapshotDate: null,
     endSnapshotDate: null,
+    pkoWindowStart: null,
+    pkoWindowEnd: null,
     pkoRealIncomeBase: 0,
     pkoRealNetSpendingBase: 0,
     pkoNetCashflowBase: 0,
     pkoNetCashflowPln: 0,
+    pkoNetTransfersOutBase: 0,
+    pkoAccountSnapshotDeltaBase: null,
+    pkoTimingOrHoldDriftBase: null,
+    externalAndMarketDeltaBase: 0,
     realNetWorthGrowthBase: 0,
     fxImpactBase: 0,
     totalNetWorthDeltaBase: 0,
@@ -957,33 +1135,16 @@ export function computeWealthSpendingBridge(params: {
   });
 
   if (pkoTransactions.length === 0) {
-    return emptyBase('Sync PKO Bank Polski transactions to unlock Wealth ↔ Spending reconciliation.');
+    return emptyBase(
+      'Sync PKO Bank Polski transactions to unlock Wealth ↔ Spending reconciliation.'
+    );
   }
 
   const sortedSnaps = sortSnapshotsAsc(snapshots);
   if (sortedSnaps.length < 2) {
-    return emptyBase('Log at least 2 Net Worth snapshots to compare wealth growth against PKO cashflow.');
-  }
-
-  // Sum PKO cashflow inside target month
-  let pkoIncomePln = 0;
-  let pkoGrossExpensePln = 0;
-  let pkoOffsetPln = 0;
-  let monthTxCount = 0;
-
-  for (const tx of pkoTransactions) {
-    if (!tx.bookingDate.startsWith(monthKey)) continue;
-    monthTxCount++;
-    if (tx.isExcluded || tx.direction === 'transfer') continue;
-
-    const amt = Math.abs(Number(tx.amount) || 0);
-    if (tx.direction === 'income') pkoIncomePln += amt;
-    else if (tx.direction === 'expense') pkoGrossExpensePln += amt;
-    else if (tx.direction === 'offset') pkoOffsetPln += amt;
-  }
-
-  if (monthTxCount === 0) {
-    return emptyBase(`No PKO transactions recorded in ${monthLabel}.`);
+    return emptyBase(
+      'Log at least 2 Net Worth snapshots to compare wealth growth against PKO cashflow.'
+    );
   }
 
   // Find start & end snapshots bracketing or spanning this month
@@ -1004,9 +1165,60 @@ export function computeWealthSpendingBridge(params: {
     snapsInMonth[0] ??
     null;
 
+  const anyTxInTargetMonth = pkoTransactions.some((tx) =>
+    tx.bookingDate.startsWith(monthKey)
+  );
+
   if (!startSnap || !endSnap || startSnap.date >= endSnap.date) {
+    if (!anyTxInTargetMonth) {
+      return emptyBase(`No PKO transactions recorded in ${monthLabel}.`);
+    }
     return emptyBase(
       `Need at least 2 snapshots spanning ${monthLabel} to compute Net Worth growth.`
+    );
+  }
+
+  // Sum PKO cashflow strictly over the half-open snapshot interval (startSnap.date, endSnap.date]
+  let pkoIncomePln = 0;
+  let pkoGrossExpensePln = 0;
+  let pkoOffsetPln = 0;
+  let pkoNetTransfersOutPln = 0;
+  let pkoBookedSignedSumPln = 0;
+  let intervalTxCount = 0;
+
+  for (const tx of pkoTransactions) {
+    if (tx.bookingDate <= startSnap.date || tx.bookingDate > endSnap.date) {
+      continue;
+    }
+    intervalTxCount++;
+    const amt = Math.abs(Number(tx.amount) || 0);
+    const indicator: CreditDebitIndicator =
+      tx.creditDebitIndicator ??
+      (tx.direction === 'income' || tx.direction === 'offset' ? 'CRDT' : 'DBIT');
+    const signedPln =
+      typeof tx.signedAmount === 'number' && Number.isFinite(tx.signedAmount)
+        ? tx.signedAmount
+        : indicator === 'DBIT'
+          ? -amt
+          : amt;
+
+    pkoBookedSignedSumPln += signedPln;
+
+    if (tx.isExcluded || tx.direction === 'transfer') {
+      pkoNetTransfersOutPln += -signedPln;
+      continue;
+    }
+
+    if (tx.direction === 'income') pkoIncomePln += amt;
+    else if (tx.direction === 'expense') pkoGrossExpensePln += amt;
+    else if (tx.direction === 'offset') pkoOffsetPln += amt;
+  }
+
+  if (intervalTxCount === 0) {
+    return emptyBase(
+      anyTxInTargetMonth
+        ? `No PKO transactions booked between snapshots ${startSnap.date} and ${endSnap.date}.`
+        : `No PKO transactions recorded in ${monthLabel}.`
     );
   }
 
@@ -1023,27 +1235,23 @@ export function computeWealthSpendingBridge(params: {
 
   // Match computeFxAttribution's ratePrev basis (startSnap.fxRates) so PLN cashflow and PLN balance realGrowth use identical FX
   const cashflowFxBasis = startSnap.fxRates ?? endSnap.fxRates;
-  const pkoRealIncomeBase = Number(
-    convertCurrency(
-      pkoIncomePln,
-      'PLN',
-      baseCurrency,
-      cashflowFxBasis,
-      latestRates
-    ).toFixed(2)
-  );
-  const pkoRealNetSpendingBase = Number(
-    convertCurrency(
-      pkoNetSpendPln,
-      'PLN',
-      baseCurrency,
-      cashflowFxBasis,
-      latestRates
-    ).toFixed(2)
-  );
+  const toBaseAtStartFx = (pln: number) =>
+    Number(
+      convertCurrency(
+        pln,
+        'PLN',
+        baseCurrency,
+        cashflowFxBasis,
+        latestRates
+      ).toFixed(2)
+    );
+
+  const pkoRealIncomeBase = toBaseAtStartFx(pkoIncomePln);
+  const pkoRealNetSpendingBase = toBaseAtStartFx(pkoNetSpendPln);
   const pkoNetCashflowBase = Number(
     (pkoRealIncomeBase - pkoRealNetSpendingBase).toFixed(2)
   );
+  const pkoNetTransfersOutBase = toBaseAtStartFx(pkoNetTransfersOutPln);
 
   const realNetWorthGrowthBase = Number(attribution.realGrowth.toFixed(2));
   const fxImpactBase = Number(attribution.fxImpact.toFixed(2));
@@ -1054,6 +1262,28 @@ export function computeWealthSpendingBridge(params: {
     (realNetWorthGrowthBase - pkoNetCashflowBase).toFixed(2)
   );
 
+  // If an account is explicitly linked to PKO (`isPkoLinked`), separate unbooked card holds / timing drift on PKO
+  // from true market returns & external non-PKO cashflows
+  const pkoLinkedAccount =
+    accounts.find((a) => a.isPkoLinked && a.currency === 'PLN') ?? null;
+
+  let pkoAccountSnapshotDeltaBase: number | null = null;
+  let pkoTimingOrHoldDriftBase: number | null = null;
+  let externalAndMarketDeltaBase = nonPkoDeltaBase;
+
+  if (pkoLinkedAccount) {
+    const prevPkoBal = Number(startSnap.balances[pkoLinkedAccount.id] ?? 0);
+    const currPkoBal = Number(endSnap.balances[pkoLinkedAccount.id] ?? 0);
+    const pkoSnapDeltaPln = currPkoBal - prevPkoBal;
+    const pkoDriftPln = pkoSnapDeltaPln - pkoBookedSignedSumPln;
+
+    pkoAccountSnapshotDeltaBase = toBaseAtStartFx(pkoSnapDeltaPln);
+    pkoTimingOrHoldDriftBase = toBaseAtStartFx(pkoDriftPln);
+    externalAndMarketDeltaBase = Number(
+      (nonPkoDeltaBase - pkoTimingOrHoldDriftBase).toFixed(2)
+    );
+  }
+
   const alignmentThreshold = Math.max(
     10,
     convertCurrency(75, 'PLN', baseCurrency, endSnap.fxRates, latestRates)
@@ -1061,11 +1291,11 @@ export function computeWealthSpendingBridge(params: {
 
   let explanation: string;
   if (Math.abs(nonPkoDeltaBase) <= alignmentThreshold) {
-    explanation = `Closely aligned — PKO net cashflow accounts for nearly all FX-adjusted wealth change (${startSnap.date} → ${endSnap.date}).`;
+    explanation = `Closely aligned — PKO net cashflow (${startSnap.date} → ${endSnap.date}) accounts for nearly all FX-adjusted wealth change.`;
   } else if (nonPkoDeltaBase > 0) {
     explanation = `Real wealth grew above PKO cashflow — driven by investment market returns, non-PKO inflows (USD/EUR/RSUs), or cash savings (${startSnap.date} → ${endSnap.date}).`;
   } else {
-    explanation = `Real wealth trailed PKO cashflow — attributable to investment market pullbacks, non-PKO/cash spending, or snapshot timing (${startSnap.date} → ${endSnap.date}).`;
+    explanation = `Real wealth trailed PKO cashflow — attributable to investment market pullbacks, non-PKO/cash spending, or pending card holds (${startSnap.date} → ${endSnap.date}).`;
   }
 
   return {
@@ -1075,30 +1305,20 @@ export function computeWealthSpendingBridge(params: {
     unavailableReason: null,
     startSnapshotDate: startSnap.date,
     endSnapshotDate: endSnap.date,
+    pkoWindowStart: addDaysToDateString(startSnap.date, 1),
+    pkoWindowEnd: endSnap.date,
     pkoRealIncomeBase,
     pkoRealNetSpendingBase,
     pkoNetCashflowBase,
     pkoNetCashflowPln,
+    pkoNetTransfersOutBase,
+    pkoAccountSnapshotDeltaBase,
+    pkoTimingOrHoldDriftBase,
+    externalAndMarketDeltaBase,
     realNetWorthGrowthBase,
     fxImpactBase,
     totalNetWorthDeltaBase,
     nonPkoDeltaBase,
     explanation,
   };
-}
-
-/**
- * Helper used on Overview & Charts pages to compute current Liquid Pillar total in baseCurrency.
- */
-export function getLatestLiquidPillarBase(
-  snapshots: readonly Snapshot[],
-  accounts: readonly Account[],
-  baseCurrency: Currency,
-  latestRates: FxRates
-): number {
-  const sorted = sortSnapshotsAsc(snapshots);
-  const latest = sorted[sorted.length - 1];
-  if (!latest) return 0;
-  return computeSnapshotValuation(latest, accounts, baseCurrency, latestRates)
-    .pillars.liquid;
 }

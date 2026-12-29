@@ -2,7 +2,6 @@ import { describe, expect, it } from 'vitest';
 import { analyzeRecurringAndMerchants } from '../shared/recurringDetector';
 import type { Account, FxRates, PkoTransaction, Snapshot } from '../shared/schemas';
 import {
-  computeAdaptiveCashflowTrend,
   computeCategoryStackedMonthlySeries,
   computeLiquidRunway,
   computeMonthlyBurnCurve,
@@ -277,17 +276,6 @@ describe('Milestone 3 — Heatmap, Adaptive Cashflow & Category Stacked Monthly 
     expect(heatmap.trackedDaysCount).toBe(5);
     expect(heatmap.zeroSpendDaysCount).toBe(3);
     expect(heatmap.cells[10].isFuture).toBe(true); // Dec 11 is future -> not counted as zero-spend
-
-    // <= 35 days -> daily granularity
-    const dailyTrend = computeAdaptiveCashflowTrend(txs, '2026-12-01', '2026-12-31');
-    expect(dailyTrend.granularity).toBe('day');
-    expect(dailyTrend.points).toHaveLength(31);
-
-    // > 35 days -> monthly granularity
-    const monthlyTrend = computeAdaptiveCashflowTrend(txs, '2026-10-01', '2026-12-31');
-    expect(monthlyTrend.granularity).toBe('month');
-    expect(monthlyTrend.points).toHaveLength(1);
-    expect(monthlyTrend.points[0].netCashflowPln).toBe(9800);
 
     // Stacked monthly series nets category offsets
     const stacked = computeCategoryStackedMonthlySeries([

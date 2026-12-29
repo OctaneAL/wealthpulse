@@ -46,6 +46,7 @@ import {
   isEnableBankingConfigured,
   PKO_ASPSP_NAME,
   type EnableBankingClient,
+  type EnableBankingPsuHeaders,
   type EnableBankingRawTransaction,
 } from './enableBanking';
 
@@ -657,6 +658,30 @@ export async function ensurePkoSyncStatusRow(db: AppDb) {
   );
 }
 
+// Cached booked/hold balance telemetry (also persisted in pkoSyncStatus.lastSyncMessage so zero DB migrations are needed)
+let lastKnownBalanceTelemetry: {
+  bookedBalance: number | null;
+  blockedHoldsTotal: number | null;
+} | null = null;
+
+export function parseBalanceTelemetryFromSyncMessage(message: string | null | undefined): {
+  bookedBalance: number | null;
+  blockedHoldsTotal: number | null;
+} {
+  if (!message) {
+    return { bookedBalance: null, blockedHoldsTotal: null };
+  }
+  const bookedMatch = /Booked:\s*(-?\d+(?:\.\d{1,2})?)\s*PLN/i.exec(message);
+  const holdsMatch = /Card holds:\s*(\d+(?:\.\d{1,2})?)\s*PLN/i.exec(message);
+  const bookedNum = bookedMatch ? Number(bookedMatch[1]) : NaN;
+  const holdsNum = holdsMatch ? Number(holdsMatch[1]) : NaN;
+
+  return {
+    bookedBalance: Number.isFinite(bookedNum) ? bookedNum : null,
+    blockedHoldsTotal: Number.isFinite(holdsNum) ? holdsNum : null,
+  };
+}
+
 export async function getPkoStatusResponse(db: AppDb): Promise<PkoSyncStatusResponse> {
   const [row, countRows, pendingCountRows] = await Promise.all([
     ensurePkoSyncStatusRow(db),
@@ -678,9 +703,18 @@ export async function getPkoStatusResponse(db: AppDb): Promise<PkoSyncStatusResp
     ? `${row.sessionId.slice(0, 6)}…${row.sessionId.slice(-4)}`
     : null;
 
+  const connected = Boolean(row.sessionId && row.accountUid);
+  const parsedTelemetry = parseBalanceTelemetryFromSyncMessage(row.lastSyncMessage);
+  const bookedBalance = connected
+    ? (parsedTelemetry.bookedBalance ?? lastKnownBalanceTelemetry?.bookedBalance ?? null)
+    : null;
+  const blockedHoldsTotal = connected
+    ? (parsedTelemetry.blockedHoldsTotal ?? lastKnownBalanceTelemetry?.blockedHoldsTotal ?? null)
+    : null;
+
   return {
     configured: isEnableBankingConfigured(),
-    connected: Boolean(row.sessionId && row.accountUid),
+    connected,
     syncInProgress,
     sessionIdMasked,
     accountUid: row.accountUid ?? null,
@@ -690,6 +724,8 @@ export async function getPkoStatusResponse(db: AppDb): Promise<PkoSyncStatusResp
     consentValidUntil: row.consentValidUntil ? row.consentValidUntil.toISOString() : null,
     consentDaysRemaining: daysRemaining,
     latestBalance: row.latestBalance !== null ? Number(row.latestBalance) : null,
+    bookedBalance,
+    blockedHoldsTotal,
     latestBalanceAt: row.latestBalanceAt ? row.latestBalanceAt.toISOString() : null,
     lastSyncAt: row.lastSyncAt ? row.lastSyncAt.toISOString() : null,
     lastSyncStatus: effectiveStatus,
@@ -1398,6 +1434,7 @@ export async function syncPkoAccount(
   options?: {
     days?: number;
     client?: EnableBankingClient;
+    psuHeaders?: EnableBankingPsuHeaders | null;
   }
 ): Promise<PkoSyncRunResult> {
   if (syncInProgress) {
@@ -1406,6 +1443,7 @@ export async function syncPkoAccount(
 
   const daysLookback = Math.min(365, Math.max(1, options?.days ?? 14));
   const ebClient = options?.client ?? enableBankingClient;
+  const psuHeaders = options?.psuHeaders ?? null;
 
   syncInProgress = true;
   try {
@@ -1416,31 +1454,31 @@ export async function syncPkoAccount(
 
     const todayWarsaw = getTodayInTimeZone('Europe/Warsaw');
     const dateFrom = addDaysToDateString(todayWarsaw, -(daysLookback - 1));
-    const pendingLookbackDays = Math.min(daysLookback, 30);
-    const pendingDateFrom = addDaysToDateString(todayWarsaw, -(pendingLookbackDays - 1));
 
-    const fetchPendingPromise =
-      typeof ebClient.fetchPendingAndHoldTransactions === 'function'
-        ? ebClient.fetchPendingAndHoldTransactions(statusRow.accountUid, pendingDateFrom)
-        : Promise.resolve({ transactions: [] as EnableBankingRawTransaction[], succeeded: true });
+    const [balanceResult, rawTransactions, rules, existingPendingRows] = await Promise.all([
+      ebClient.fetchLatestBalance(statusRow.accountUid, psuHeaders),
+      ebClient.fetchAllTransactions(statusRow.accountUid, dateFrom, psuHeaders),
+      listPkoRules(db),
+      db
+        .select()
+        .from(pkoTransactions)
+        .where(like(pkoTransactions.id, `${PENDING_PKO_ID_PREFIX}%`)),
+    ]);
 
-    const [balanceResult, rawBookedTransactions, pendingFetch, rules, existingPendingRows] =
-      await Promise.all([
-        ebClient.fetchLatestBalance(statusRow.accountUid),
-        ebClient.fetchAllTransactions(statusRow.accountUid, dateFrom),
-        fetchPendingPromise,
-        listPkoRules(db),
-        db
-          .select()
-          .from(pkoTransactions)
-          .where(like(pkoTransactions.id, `${PENDING_PKO_ID_PREFIX}%`)),
-      ]);
+    const bookedBalance = balanceResult?.bookedAmount ?? null;
+    const blockedHoldsTotal = balanceResult?.blockedHoldsAmount ?? null;
+    if (balanceResult) {
+      lastKnownBalanceTelemetry = {
+        bookedBalance,
+        blockedHoldsTotal,
+      };
+    }
 
     const userExamples = await buildUserFewShotExamples(db, rules);
-    const normalizedTxs = normalizeEnableBankingTransactions(
-      [...rawBookedTransactions, ...pendingFetch.transactions],
-      { includePending: true, fallbackDate: todayWarsaw }
-    );
+    const normalizedTxs = normalizeEnableBankingTransactions(rawTransactions, {
+      includePending: true,
+      fallbackDate: todayWarsaw,
+    });
 
     const activePendingIds = new Set(
       normalizedTxs.filter((t) => t.isPending).map((t) => t.id)
@@ -1477,16 +1515,11 @@ export async function syncPkoAccount(
       userExamples,
     });
 
-    const defaultContainedPending = rawBookedTransactions.some((r) => {
-      const st = typeof r.status === 'string' ? r.status.trim().toUpperCase() : '';
-      return st === 'PDNG' || st === 'HOLD';
-    });
-
     const { reconciledToInsert, stalePendingIdsToDelete } = reconcileSettledPendingRows({
       toInsert: plan.toInsert,
       existingPendingRows,
       activePendingIds,
-      pendingFetchSucceeded: pendingFetch.succeeded || defaultContainedPending,
+      pendingFetchSucceeded: true,
       todayWarsaw,
     });
 
@@ -1536,6 +1569,13 @@ export async function syncPkoAccount(
               : '')
           : '';
 
+      const balanceTelemetrySuffix =
+        bookedBalance !== null && blockedHoldsTotal !== null
+          ? `; Booked: ${bookedBalance.toFixed(2)} PLN, Card holds: ${blockedHoldsTotal.toFixed(2)} PLN`
+          : bookedBalance !== null
+            ? `; Booked: ${bookedBalance.toFixed(2)} PLN`
+            : '';
+
       await tx
         .update(pkoSyncStatus)
         .set({
@@ -1547,7 +1587,7 @@ export async function syncPkoAccount(
             : {}),
           lastSyncAt: now,
           lastSyncStatus: healthStatus,
-          lastSyncMessage: `Synced ${reconciledToInsert.length} new transaction(s) (${fetchedBookedCount} booked checked from ${dateFrom}${pendingSummarySuffix}).`,
+          lastSyncMessage: `Synced ${reconciledToInsert.length} new transaction(s) (${fetchedBookedCount} booked checked from ${dateFrom}${pendingSummarySuffix}${balanceTelemetrySuffix}).`,
           lastSyncedDateFrom: earliestSynced,
         })
         .where(eq(pkoSyncStatus.id, 1));
@@ -1570,6 +1610,8 @@ export async function syncPkoAccount(
         : statusRow.latestBalance !== null
           ? Number(statusRow.latestBalance)
           : null,
+      bookedBalance,
+      blockedHoldsTotal,
     };
   } catch (err) {
     const isExpired = err instanceof ConsentExpiredError;

@@ -252,6 +252,8 @@ export interface PkoSyncStatusResponse {
   consentValidUntil: string | null;
   consentDaysRemaining: number | null;
   latestBalance: number | null;
+  bookedBalance?: number | null;
+  blockedHoldsTotal?: number | null;
   latestBalanceAt: string | null;
   lastSyncAt: string | null;
   lastSyncStatus: PkoSyncHealthStatus;
@@ -332,6 +334,8 @@ export interface PkoSyncRunResult {
   geminiCategorizedCount: number;
   fallbackCategorizedCount: number;
   latestBalance: number | null;
+  bookedBalance?: number | null;
+  blockedHoldsTotal?: number | null;
 }
 
 export const BulkUpdatePkoTransactionsInputSchema = z.object({

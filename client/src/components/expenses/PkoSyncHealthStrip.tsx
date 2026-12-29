@@ -72,7 +72,7 @@ export function PkoSyncHealthStrip({
                 </Badge>
               )}
 
-              {pendingCount > 0 && (
+              {pendingCount > 0 ? (
                 <button
                   type="button"
                   onClick={onViewPendingHolds}
@@ -89,7 +89,21 @@ export function PkoSyncHealthStrip({
                     )
                   </span>
                 </button>
-              )}
+              ) : (pkoStatus?.blockedHoldsTotal ?? 0) > 0 ? (
+                <span
+                  title="Total unsettled card blocks (blokady kartowe = Booked balance minus Available balance). Enable Banking's PolishAPI integration only exposes itemized merchants once PKO settles each charge (1–3 days), at which point WealthPulse places it on its real purchase date."
+                  className="inline-flex items-center gap-1.5 px-2.5 py-0.5 rounded-full text-[11px] font-medium bg-amber-500/15 text-amber-400 border border-amber-500/30 tabular-nums"
+                >
+                  <Clock className="w-3 h-3" />
+                  <span>
+                    Card holds:{' '}
+                    <MoneyValue
+                      amount={toDisplayAmount(pkoStatus!.blockedHoldsTotal!)}
+                      currency={displayCurrency}
+                    />
+                  </span>
+                </span>
+              ) : null}
             </div>
 
             <div className="flex flex-wrap items-center gap-3 text-[11px] text-[var(--text-muted)] mt-1 tabular-nums">
@@ -112,6 +126,18 @@ export function PkoSyncHealthStrip({
                     <MoneyValue amount={pkoStatus.latestBalance} currency="PLN" />
                   </strong>
                 </span>
+              )}
+              {pkoStatus?.bookedBalance != null &&
+                (pkoStatus.blockedHoldsTotal ?? 0) > 0 && (
+                  <span>
+                    Booked:{' '}
+                    <strong className="text-[var(--text-secondary)]">
+                      <MoneyValue amount={pkoStatus.bookedBalance} currency="PLN" />
+                    </strong>
+                  </span>
+                )}
+              {pkoStatus?.blockedHoldsTotal === 0 && pkoStatus?.bookedBalance != null && (
+                <span>Card holds: 0,00 zł</span>
               )}
             </div>
           </div>

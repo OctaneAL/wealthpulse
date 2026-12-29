@@ -15,9 +15,13 @@ import { computeLiquidRunway } from '../shared/wealthBridges';
 import {
   ConsentExpiredError,
   EnableBankingClient,
+  extractInteractivePsuHeaders,
+  isPublicIpAddress,
+  selectPrimaryBalance,
 } from '../server/src/pko/enableBanking';
 import {
   normalizeEnableBankingTransactions,
+  parseBalanceTelemetryFromSyncMessage,
   reconcileSettledPendingRows,
   type ExistingPendingDbRow,
   type PlannedNewTransactionRow,
@@ -87,26 +91,84 @@ describe('Phase 2: Live Pending/Blocked Card Holds, Settlement Carryover & Share
     expect(allegroHold.fallbackMerchantName.toLowerCase()).toContain('allegro');
   });
 
-  it('fetches HOLD and PDNG transactions from Enable Banking and degrades gracefully on non-auth ASPSP errors', async () => {
+  it('computes Booked minus Available card holds total, protects PKO 4x/day PSD2 quota with single-call sync + interactive PSU headers, and falls back on HTTP 422', async () => {
+    // 1. Live Card Holds total = Booked (CLBD / ITBD) - Available (ITAV / CLAV)
+    const balWithHolds = selectPrimaryBalance([
+      { balance_type: 'CLBD', balance_amount: { amount: '12650.40', currency: 'PLN' } },
+      { balance_type: 'ITAV', balance_amount: { amount: '12465.00', currency: 'PLN' } },
+    ]);
+    expect(balWithHolds?.amount).toBe(12465);
+    expect(balWithHolds?.bookedAmount).toBe(12650.4);
+    expect(balWithHolds?.blockedHoldsAmount).toBe(185.4);
+
+    const parsedTelemetry = parseBalanceTelemetryFromSyncMessage(
+      'Synced 0 new transaction(s) (18 booked checked from 2026-12-16; Booked: 12650.40 PLN, Card holds: 185.40 PLN).'
+    );
+    expect(parsedTelemetry).toEqual({
+      bookedBalance: 12650.4,
+      blockedHoldsTotal: 185.4,
+    });
+
+    // 2. Public IP validation strictly strips private, loopback, and Tailscale CGNAT addresses
+    expect(isPublicIpAddress('127.0.0.1')).toBeNull();
+    expect(isPublicIpAddress('192.168.1.25')).toBeNull();
+    expect(isPublicIpAddress('10.12.0.5')).toBeNull();
+    expect(isPublicIpAddress('100.78.10.4')).toBeNull();
+    expect(isPublicIpAddress('::1')).toBeNull();
+    expect(isPublicIpAddress('83.9.142.55:54321')).toBe('83.9.142.55');
+
+    const psu = extractInteractivePsuHeaders({
+      headers: {
+        'x-forwarded-for': '10.0.0.2, 83.9.142.55',
+        'user-agent': 'Mozilla/5.0 (Macintosh; Intel Mac OS X 14_5)',
+        'accept-language': 'pl-PL,pl;q=0.9',
+      },
+    });
+    expect(psu).toEqual({
+      ipAddress: '83.9.142.55',
+      userAgent: 'Mozilla/5.0 (Macintosh; Intel Mac OS X 14_5)',
+      acceptLanguage: 'pl-PL,pl;q=0.9',
+    });
+
+    // Localhost requests return null PSU headers so private IPs are never leaked to Enable Banking
+    expect(
+      extractInteractivePsuHeaders({
+        headers: { 'user-agent': 'Mozilla/5.0' },
+        ip: '127.0.0.1',
+      })
+    ).toBeNull();
+
+    // 3. Single-pass fetchAllTransactions forwards PSU headers and transparently retries without them on HTTP 422
     const { privateKey } = crypto.generateKeyPairSync('rsa', {
       modulusLength: 2048,
       publicKeyEncoding: { type: 'spki', format: 'pem' },
       privateKeyEncoding: { type: 'pkcs8', format: 'pem' },
     });
 
-    const requestedUrls: string[] = [];
-    const mockFetch = vi.fn(async (input: Parameters<typeof fetch>[0]) => {
-      const url = String(input);
-      requestedUrls.push(url);
+    const callLog: Array<{ url: string; psuIp: string | null }> = [];
+    let failWith422OnPsu = false;
 
-      if (url.includes('transaction_status=HOLD')) {
+    const mockFetch = vi.fn(
+      async (input: Parameters<typeof fetch>[0], init?: Parameters<typeof fetch>[1]) => {
+        const url = String(input);
+        const hdrs = (init?.headers ?? {}) as Record<string, string>;
+        const psuIp = hdrs['Psu-Ip-Address'] ?? null;
+        callLog.push({ url, psuIp });
+
+        if (failWith422OnPsu && psuIp) {
+          return new Response(
+            JSON.stringify({ error_code: 'PSU_HEADER_NOT_PROVIDED', message: 'Missing Psu-Geo' }),
+            { status: 422 }
+          );
+        }
+
         return new Response(
           JSON.stringify({
             transactions: [
-              // ASPSP omits status inside HOLD response -> client tags status: 'HOLD'
               {
-                entry_reference: 'H-777',
-                transaction_date: '2026-12-28',
+                entry_reference: 'BOOK-101',
+                status: 'BOOK',
+                booking_date: '2026-12-28',
                 credit_debit_indicator: 'DBIT',
                 transaction_amount: { amount: '42.00', currency: 'PLN' },
                 remittance_information: ['LIDL'],
@@ -116,16 +178,7 @@ describe('Phase 2: Live Pending/Blocked Card Holds, Settlement Carryover & Share
           { status: 200 }
         );
       }
-
-      if (url.includes('transaction_status=PDNG')) {
-        // Simulate ASPSP returning 422 unsupported filter on PDNG -> must not break HOLD result!
-        return new Response(JSON.stringify({ message: 'PDNG not supported' }), {
-          status: 422,
-        });
-      }
-
-      return new Response(JSON.stringify({ transactions: [] }), { status: 200 });
-    }) as unknown as typeof fetch;
+    ) as unknown as typeof fetch;
 
     const client = new EnableBankingClient(
       () => ({
@@ -136,12 +189,20 @@ describe('Phase 2: Live Pending/Blocked Card Holds, Settlement Carryover & Share
       mockFetch
     );
 
-    const res = await client.fetchPendingAndHoldTransactions('acc-1', '2026-12-15');
-    expect(res.succeeded).toBe(true);
-    expect(res.transactions).toHaveLength(1);
-    expect(res.transactions[0].status).toBe('HOLD');
-    expect(requestedUrls.some((u) => u.includes('transaction_status=HOLD'))).toBe(true);
-    expect(requestedUrls.some((u) => u.includes('transaction_status=PDNG'))).toBe(true);
+    const rows1 = await client.fetchAllTransactions('acc-1', '2026-12-15', psu);
+    expect(rows1).toHaveLength(1);
+    expect(callLog).toHaveLength(1);
+    expect(callLog[0].url).not.toContain('transaction_status=');
+    expect(callLog[0].psuIp).toBe('83.9.142.55');
+
+    // Simulate ASPSP returning 422 on PSU headers -> client retries automatically without PSU headers!
+    failWith422OnPsu = true;
+    callLog.length = 0;
+    const rows2 = await client.fetchAllTransactions('acc-1', '2026-12-15', psu);
+    expect(rows2).toHaveLength(1);
+    expect(callLog).toHaveLength(2);
+    expect(callLog[0].psuIp).toBe('83.9.142.55');
+    expect(callLog[1].psuIp).toBeNull();
 
     // 401 still throws ConsentExpiredError immediately
     const expiredClient = new EnableBankingClient(
@@ -155,9 +216,9 @@ describe('Phase 2: Live Pending/Blocked Card Holds, Settlement Carryover & Share
           status: 401,
         })) as unknown as typeof fetch
     );
-    await expect(
-      expiredClient.fetchPendingAndHoldTransactions('acc-1', '2026-12-15')
-    ).rejects.toBeInstanceOf(ConsentExpiredError);
+    await expect(expiredClient.fetchAllTransactions('acc-1', '2026-12-15')).rejects.toBeInstanceOf(
+      ConsentExpiredError
+    );
   });
 
   it('replaces settled pending holds without duplicates, carries over manual overrides/notes, and guards transient rate-limits', () => {

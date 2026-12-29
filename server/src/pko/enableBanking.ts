@@ -1,4 +1,5 @@
 import crypto from 'node:crypto';
+import net from 'node:net';
 import { importPKCS8, SignJWT } from 'jose';
 
 export const ENABLE_BANKING_BASE_URL = 'https://api.enablebanking.com';
@@ -249,14 +250,141 @@ export function selectActivePlnAccount(
   };
 }
 
+export interface PkoBalanceSummary {
+  amount: number;
+  bookedAmount: number | null;
+  blockedHoldsAmount: number | null;
+  referenceAt: Date;
+}
+
+export interface EnableBankingPsuHeaders {
+  ipAddress: string;
+  userAgent: string;
+  accept?: string;
+  acceptLanguage?: string;
+  referer?: string;
+}
+
+export function isPublicIpAddress(rawIp: string | null | undefined): string | null {
+  if (!rawIp) return null;
+  let candidate = rawIp.trim();
+  if (!candidate) return null;
+
+  // Strip surrounding brackets on IPv6 or port on IPv4 (e.g. "203.0.113.10:54123")
+  if (candidate.startsWith('[') && candidate.includes(']')) {
+    candidate = candidate.slice(1, candidate.indexOf(']'));
+  } else if (/^\d{1,3}(?:\.\d{1,3}){3}:\d+$/.test(candidate)) {
+    candidate = candidate.slice(0, candidate.lastIndexOf(':'));
+  }
+
+  candidate = candidate.replace(/^::ffff:/i, '');
+  const family = net.isIP(candidate);
+
+  if (family === 4) {
+    const parts = candidate.split('.').map(Number);
+    const [a, b] = parts;
+    if (
+      a === 0 ||
+      a === 10 ||
+      a === 127 ||
+      (a === 169 && b === 254) ||
+      (a === 172 && b >= 16 && b <= 31) ||
+      (a === 192 && b === 168) ||
+      (a === 100 && b >= 64 && b <= 127) ||
+      a >= 224
+    ) {
+      return null;
+    }
+    return candidate;
+  }
+
+  if (family === 6) {
+    const lower = candidate.toLowerCase();
+    if (
+      lower === '::' ||
+      lower === '::1' ||
+      lower.startsWith('fc') ||
+      lower.startsWith('fd') ||
+      /^fe[89ab]/.test(lower)
+    ) {
+      return null;
+    }
+    return candidate;
+  }
+
+  return null;
+}
+
+/**
+ * Extracts validated interactive PSU headers from an incoming browser request so manual user-triggered
+ * syncs use PolishAPI's interactive PSU budget (`isDirectPsu = true`) instead of burning the 4x/24h
+ * background PSD2 regulatory quota. Strictly omits private/local/VPN IPs.
+ */
+export function extractInteractivePsuHeaders(reqLike: {
+  headers?: Record<string, string | string[] | undefined>;
+  ip?: string;
+}): EnableBankingPsuHeaders | null {
+  const headers = reqLike.headers ?? {};
+  const getHeader = (name: string): string | undefined => {
+    const val = headers[name] ?? headers[name.toLowerCase()];
+    if (Array.isArray(val)) return val[0]?.trim();
+    return typeof val === 'string' ? val.trim() : undefined;
+  };
+
+  const xff = getHeader('x-forwarded-for');
+  let publicIp: string | null = null;
+  if (xff) {
+    for (const part of xff.split(',')) {
+      const valid = isPublicIpAddress(part);
+      if (valid) {
+        publicIp = valid;
+        break;
+      }
+    }
+  }
+  if (!publicIp) {
+    publicIp = isPublicIpAddress(getHeader('x-real-ip')) ?? isPublicIpAddress(reqLike.ip);
+  }
+
+  const userAgent = getHeader('user-agent');
+  if (!publicIp || !userAgent) {
+    return null;
+  }
+
+  const accept = getHeader('accept');
+  const acceptLanguage = getHeader('accept-language');
+  const referer = getHeader('referer');
+
+  return {
+    ipAddress: publicIp,
+    userAgent: userAgent.slice(0, 512),
+    ...(accept ? { accept: accept.slice(0, 256) } : {}),
+    ...(acceptLanguage ? { acceptLanguage: acceptLanguage.slice(0, 128) } : {}),
+    ...(referer ? { referer: referer.slice(0, 512) } : {}),
+  };
+}
+
+function extractAdjustedPlnAmount(b: EnableBankingRawBalance): number {
+  let rawAmount = Number(b.balance_amount!.amount);
+  if (b.credit_limit_included) {
+    const limitAmt = Number(b.credit_limit?.amount);
+    const limitCur = (b.credit_limit?.currency || 'PLN').toUpperCase();
+    if (limitCur === 'PLN' && Number.isFinite(limitAmt) && limitAmt > 0) {
+      rawAmount -= limitAmt;
+    }
+  }
+  return Number(rawAmount.toFixed(2));
+}
+
 /**
  * Selects the real spendable ("Available" / PolishAPI `availableBalance` / "Dostępne środki")
- * PLN balance so unsettled PKO card holds ("blokady") are already deducted, falling back to
- * booked balance (`ITBD` / `CLBD`) only when an available/expected balance is absent.
+ * PLN balance so unsettled PKO card holds ("blokady") are already deducted, and also extracts
+ * the Booked balance (`ITBD` / `CLBD`) so `blockedHoldsAmount = max(0, booked - available)`
+ * reveals the exact live total blocked on card even when PolishAPI withholds itemized `/getHolds`.
  */
 export function selectPrimaryBalance(
   balances: readonly EnableBankingRawBalance[]
-): { amount: number; referenceAt: Date } | null {
+): PkoBalanceSummary | null {
   const plnBalances = balances.filter((b) => {
     const cur = (b.balance_amount?.currency || 'PLN').toUpperCase();
     const amt = Number(b.balance_amount?.amount);
@@ -265,31 +393,44 @@ export function selectPrimaryBalance(
 
   if (plnBalances.length === 0) return null;
 
-  // Prefer Available / Expected balances (card holds already subtracted) over Booked balances
-  const priorityOrder = ['ITAV', 'CLAV', 'XPCD', 'VALU', 'ITBD', 'CLBD'];
-  let chosen: EnableBankingRawBalance | undefined;
+  const availableCodes = ['ITAV', 'CLAV', 'XPCD', 'VALU'];
+  const bookedCodes = ['ITBD', 'CLBD', 'OPBD'];
 
-  for (const code of priorityOrder) {
-    chosen = plnBalances.find((b) => (b.balance_type || '').toUpperCase() === code);
-    if (chosen) break;
+  let availableBal: EnableBankingRawBalance | undefined;
+  for (const code of availableCodes) {
+    availableBal = plnBalances.find((b) => (b.balance_type || '').toUpperCase() === code);
+    if (availableBal) break;
+  }
+  if (!availableBal) {
+    availableBal = plnBalances.find((b) =>
+      /available|dostępne|dostepne/i.test(b.name ?? '')
+    );
   }
 
-  if (!chosen) {
-    chosen =
-      plnBalances.find((b) => /available|dostępne|dostepne/i.test(b.name ?? '')) ??
-      plnBalances[0];
+  let bookedBal: EnableBankingRawBalance | undefined;
+  for (const code of bookedCodes) {
+    bookedBal = plnBalances.find((b) => (b.balance_type || '').toUpperCase() === code);
+    if (bookedBal) break;
+  }
+  if (!bookedBal) {
+    bookedBal = plnBalances.find((b) =>
+      /booked|księgowe|ksiegowe|accounting/i.test(b.name ?? '')
+    );
   }
 
-  let rawAmount = Number(chosen.balance_amount!.amount);
-  if (chosen.credit_limit_included) {
-    const limitAmt = Number(chosen.credit_limit?.amount);
-    const limitCur = (chosen.credit_limit?.currency || 'PLN').toUpperCase();
-    if (limitCur === 'PLN' && Number.isFinite(limitAmt) && limitAmt > 0) {
-      rawAmount -= limitAmt;
-    }
+  // Primary balance prefers Available / Expected over Booked
+  const chosen = availableBal ?? bookedBal ?? plnBalances[0];
+  const amount = extractAdjustedPlnAmount(chosen);
+
+  const bookedAmount = bookedBal ? extractAdjustedPlnAmount(bookedBal) : null;
+  const availableAmount = availableBal ? extractAdjustedPlnAmount(availableBal) : null;
+
+  let blockedHoldsAmount: number | null = null;
+  if (bookedAmount !== null && availableAmount !== null) {
+    const diff = Number((bookedAmount - availableAmount).toFixed(2));
+    blockedHoldsAmount = diff > 0.005 ? diff : 0;
   }
 
-  const amount = Number(rawAmount.toFixed(2));
   const parsedTime = chosen.last_change_date_time
     ? new Date(chosen.last_change_date_time)
     : chosen.reference_date
@@ -297,7 +438,12 @@ export function selectPrimaryBalance(
       : new Date();
   const referenceAt = Number.isNaN(parsedTime.getTime()) ? new Date() : parsedTime;
 
-  return { amount, referenceAt };
+  return {
+    amount,
+    bookedAmount,
+    blockedHoldsAmount,
+    referenceAt,
+  };
 }
 
 export class EnableBankingClient {
@@ -325,15 +471,29 @@ export class EnableBankingClient {
   private async requestJson<T>(
     method: 'GET' | 'POST',
     pathWithQuery: string,
-    body?: unknown
+    body?: unknown,
+    psuHeaders?: EnableBankingPsuHeaders | null
   ): Promise<T> {
     const maxRetries = 3;
     let attempt = 0;
+    let activePsuHeaders = psuHeaders ?? null;
 
     while (true) {
       const token = await this.getBearerToken();
       const url = `${this.baseUrl}${pathWithQuery}`;
       let res: Response;
+
+      const extraPsuHeaders: Record<string, string> = activePsuHeaders
+        ? {
+            'Psu-Ip-Address': activePsuHeaders.ipAddress,
+            'Psu-User-Agent': activePsuHeaders.userAgent,
+            ...(activePsuHeaders.accept ? { 'Psu-Accept': activePsuHeaders.accept } : {}),
+            ...(activePsuHeaders.acceptLanguage
+              ? { 'Psu-Accept-Language': activePsuHeaders.acceptLanguage }
+              : {}),
+            ...(activePsuHeaders.referer ? { 'Psu-Referer': activePsuHeaders.referer } : {}),
+          }
+        : {};
 
       const controller = new AbortController();
       const timeout = setTimeout(() => controller.abort(), 20_000);
@@ -344,6 +504,7 @@ export class EnableBankingClient {
           headers: {
             Authorization: `Bearer ${token}`,
             Accept: 'application/json',
+            ...extraPsuHeaders,
             ...(body !== undefined ? { 'Content-Type': 'application/json' } : {}),
           },
           ...(body !== undefined ? { body: JSON.stringify(body) } : {}),
@@ -357,6 +518,12 @@ export class EnableBankingClient {
         throw networkErr;
       } finally {
         clearTimeout(timeout);
+      }
+
+      // If an ASPSP rejects partial PSU headers with HTTP 422 (PSU_HEADER_NOT_PROVIDED), retry cleanly without PSU headers
+      if (res.status === 422 && activePsuHeaders) {
+        activePsuHeaders = null;
+        continue;
       }
 
       if (res.status === 429 || res.status >= 500) {
@@ -529,18 +696,25 @@ export class EnableBankingClient {
   }
 
   async fetchLatestBalance(
-    accountUid: string
-  ): Promise<{ amount: number; referenceAt: Date } | null> {
+    accountUid: string,
+    psuHeaders?: EnableBankingPsuHeaders | null
+  ): Promise<PkoBalanceSummary | null> {
     const res = await this.requestJson<{ balances?: EnableBankingRawBalance[] }>(
       'GET',
-      `/accounts/${encodeURIComponent(accountUid)}/balances`
+      `/accounts/${encodeURIComponent(accountUid)}/balances`,
+      undefined,
+      psuHeaders
     );
     return selectPrimaryBalance(res?.balances ?? []);
   }
 
   private async fetchTransactionsPaginated(
     accountUid: string,
-    params: { dateFrom?: string; transactionStatus?: 'BOOK' | 'PDNG' | 'HOLD' }
+    params: {
+      dateFrom?: string;
+      transactionStatus?: 'BOOK' | 'PDNG' | 'HOLD';
+      psuHeaders?: EnableBankingPsuHeaders | null;
+    }
   ): Promise<EnableBankingRawTransaction[]> {
     const all: EnableBankingRawTransaction[] = [];
     let continuationKey: string | undefined;
@@ -562,7 +736,12 @@ export class EnableBankingClient {
       const res = await this.requestJson<{
         transactions?: EnableBankingRawTransaction[];
         continuation_key?: string | null;
-      }>('GET', `/accounts/${encodeURIComponent(accountUid)}/transactions?${qs.toString()}`);
+      }>(
+        'GET',
+        `/accounts/${encodeURIComponent(accountUid)}/transactions?${qs.toString()}`,
+        undefined,
+        params.psuHeaders
+      );
 
       if (Array.isArray(res?.transactions)) {
         for (const item of res.transactions) {
@@ -585,53 +764,17 @@ export class EnableBankingClient {
     return all;
   }
 
+  /**
+   * Fetches all transactions from `dateFrom` in a single paginated pass (no `transaction_status` filter).
+   * Enable Banking returns all supported statuses (`BOOK` + `PDNG`/`HOLD` when provided by the ASPSP)
+   * without burning extra calls against PolishAPI's strict 4-requests-per-24h background quota.
+   */
   async fetchAllTransactions(
     accountUid: string,
-    dateFrom: string
+    dateFrom: string,
+    psuHeaders?: EnableBankingPsuHeaders | null
   ): Promise<EnableBankingRawTransaction[]> {
-    return this.fetchTransactionsPaginated(accountUid, { dateFrom });
-  }
-
-  /**
-   * Fetches unbooked card holds (`HOLD` -> PolishAPI `/getHolds`, *blokady*) and pending items (`PDNG`).
-   * Gracefully catches non-auth ASPSP errors (e.g. unsupported filter or rate-limit) so booked sync never breaks.
-   */
-  async fetchPendingAndHoldTransactions(
-    accountUid: string,
-    dateFrom: string
-  ): Promise<{ transactions: EnableBankingRawTransaction[]; succeeded: boolean }> {
-    const combined: EnableBankingRawTransaction[] = [];
-    const seenKeys = new Set<string>();
-    let anySucceeded = false;
-
-    for (const status of ['HOLD', 'PDNG'] as const) {
-      try {
-        const rows = await this.fetchTransactionsPaginated(accountUid, {
-          dateFrom,
-          transactionStatus: status,
-        });
-        anySucceeded = true;
-        for (const row of rows) {
-          const refKey = row.entry_reference?.trim() || row.transaction_id?.trim() || '';
-          const dedupKey = refKey
-            ? `ref:${refKey}`
-            : `sig:${row.transaction_date ?? row.value_date ?? row.booking_date ?? ''}|${row.transaction_amount?.amount ?? ''}|${row.credit_debit_indicator ?? ''}|${Array.isArray(row.remittance_information) ? row.remittance_information.join(' ') : row.remittance_information ?? ''}|${row.additional_information ?? ''}|${row.note ?? ''}`;
-          if (refKey && seenKeys.has(dedupKey)) continue;
-          seenKeys.add(dedupKey);
-          combined.push(row);
-        }
-      } catch (err) {
-        if (err instanceof ConsentExpiredError) {
-          throw err;
-        }
-        console.warn(
-          `[pko] Non-fatal warning fetching ${status} transactions:`,
-          err instanceof Error ? err.message : err
-        );
-      }
-    }
-
-    return { transactions: combined, succeeded: anySucceeded };
+    return this.fetchTransactionsPaginated(accountUid, { dateFrom, psuHeaders });
   }
 }
 

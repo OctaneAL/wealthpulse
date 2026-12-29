@@ -15,6 +15,7 @@ import { pkoCategoryRules, pkoSyncStatus } from '../db/schema';
 import {
   ConsentExpiredError,
   enableBankingClient,
+  extractInteractivePsuHeaders,
   type EnableBankingClient,
 } from './enableBanking';
 import {
@@ -176,8 +177,9 @@ export function createPkoApiRouter(
     '/sync',
     asyncHandler(async (req, res) => {
       const { days } = TriggerPkoSyncInputSchema.parse(req.body ?? {});
+      const psuHeaders = extractInteractivePsuHeaders(req);
       try {
-        const result = await syncPkoAccount(db, { days, client: ebClient });
+        const result = await syncPkoAccount(db, { days, client: ebClient, psuHeaders });
         const status = await getPkoStatusResponse(db);
         res.json({ result, status });
       } catch (err) {

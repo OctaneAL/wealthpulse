@@ -337,11 +337,14 @@ describe('PKO PSD2 Normalizer, Polish Cleaner, Offset Netting & Rule Precedence'
     expect(selected.ibanMasked).toBe('PL61 •••• •••• 1234');
 
     // Balance selector prefers Available balance (ITAV / CLAV / XPCD — card holds deducted) over Booked (CLBD)
+    // and computes blockedHoldsAmount = max(0, booked - available)
     const pickedAvailable = selectPrimaryBalance([
       { balance_type: 'CLBD', balance_amount: { amount: '3000.00', currency: 'PLN' } },
       { balance_type: 'CLAV', balance_amount: { amount: '2680.00', currency: 'PLN' } },
     ]);
     expect(pickedAvailable?.amount).toBe(2680);
+    expect(pickedAvailable?.bookedAmount).toBe(3000);
+    expect(pickedAvailable?.blockedHoldsAmount).toBe(320);
 
     // Strips overdraft credit_limit when credit_limit_included === true so own available money is returned
     const pickedWithOverdraft = selectPrimaryBalance([
@@ -354,12 +357,16 @@ describe('PKO PSD2 Normalizer, Polish Cleaner, Offset Netting & Rule Precedence'
       },
     ]);
     expect(pickedWithOverdraft?.amount).toBe(2680);
+    expect(pickedWithOverdraft?.bookedAmount).toBe(3000);
+    expect(pickedWithOverdraft?.blockedHoldsAmount).toBe(320);
 
-    // Falls back to CLBD when bank only returns booked balance
+    // Falls back to CLBD when bank only returns booked balance (blockedHoldsAmount stays null)
     const pickedFallbackBooked = selectPrimaryBalance([
       { balance_type: 'CLBD', balance_amount: { amount: '1420.50', currency: 'PLN' } },
     ]);
     expect(pickedFallbackBooked?.amount).toBe(1420.5);
+    expect(pickedFallbackBooked?.bookedAmount).toBe(1420.5);
+    expect(pickedFallbackBooked?.blockedHoldsAmount).toBeNull();
 
     // Verify 179d -> 89d fallback and ConsentExpiredError on 401
     let authCalls = 0;

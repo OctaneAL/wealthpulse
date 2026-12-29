@@ -206,7 +206,9 @@ export function usePkoLedger() {
         const holdNote =
           (result.fetchedPendingCount ?? 0) > 0
             ? `, ${result.fetchedPendingCount} active hold(s)`
-            : '';
+            : (result.blockedHoldsTotal ?? 0) > 0
+              ? ` · Card holds: ${result.blockedHoldsTotal!.toFixed(2)} PLN`
+              : '';
         pushToast(
           `Synced ${result.newCount} new transaction(s) (${result.fetchedBookedCount} booked checked${holdNote})`
         );

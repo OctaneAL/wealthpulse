@@ -1,30 +1,41 @@
 import React from 'react';
 import { formatMoney } from '@shared/fx';
-import type { ExpenseCashflowKpis } from '@shared/expenseAnalytics';
+import type {
+  CategoryNetBreakdownItem,
+  ExpenseCashflowKpis,
+} from '@shared/expenseAnalytics';
 import type { FixedVsDiscretionarySummary } from '@shared/recurringDetector';
-import type { Currency } from '@shared/schemas';
+import type { Currency, ExpenseCategory } from '@shared/schemas';
 import { cn } from '../../lib/utils';
 import { Badge, Card, MoneyValue } from '../ui/primitives';
 
 interface ExpenseKpiStripProps {
   activeLabel: string;
   kpisPln: ExpenseCashflowKpis;
+  categoryBreakdownPln: readonly CategoryNetBreakdownItem[];
   fixedVsDiscretionary: FixedVsDiscretionarySummary;
   displayCurrency: Currency;
   toDisplayAmount: (pln: number) => number;
   privacyBlur: boolean;
+  onSelectCategory?: (category: ExpenseCategory) => void;
   onViewExcludedInLedger?: () => void;
 }
 
 export function ExpenseKpiStrip({
   activeLabel,
   kpisPln,
+  categoryBreakdownPln,
   fixedVsDiscretionary,
   displayCurrency,
   toDisplayAmount,
   privacyBlur,
+  onSelectCategory,
   onViewExcludedInLedger,
 }: ExpenseKpiStripProps) {
+  const positiveCategories = categoryBreakdownPln.filter((c) => c.netExpense > 0);
+  const topCategory = positiveCategories[0] ?? null;
+  const secondCategory = positiveCategories[1] ?? null;
+
   return (
     <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-4">
       {/* KPI 1: Real Net Spending */}
@@ -37,7 +48,7 @@ export function ExpenseKpiStrip({
         }
       >
         <div className="flex items-center justify-between gap-1 text-xs text-[var(--text-secondary)]">
-          <span className="truncate">Real Net Spending ({activeLabel})</span>
+          <span className="truncate">Net Spending ({activeLabel})</span>
           {kpisPln.spendingDeltaPct !== null ? (
             <Badge tone={kpisPln.spendingDeltaPct <= 0 ? 'positive' : 'negative'}>
               {kpisPln.spendingDeltaPct > 0 ? '+' : ''}
@@ -57,7 +68,7 @@ export function ExpenseKpiStrip({
 
         <div className="text-[11px] text-[var(--text-muted)] space-y-0.5 tabular-nums">
           <div>
-            Burn:{' '}
+            Daily avg:{' '}
             <strong className="text-[var(--text-secondary)]">
               <MoneyValue
                 amount={toDisplayAmount(kpisPln.dailyBurnRate)}
@@ -83,67 +94,66 @@ export function ExpenseKpiStrip({
         </div>
       </Card>
 
-      {/* KPI 2: Real Income */}
+      {/* KPI 2: Top Spending Category */}
       <Card className="p-4 flex flex-col justify-between space-y-2">
-        <div className="flex items-center justify-between text-xs text-[var(--text-secondary)]">
-          <span>Real Income</span>
-          <span className="text-[11px] text-[var(--text-muted)] tabular-nums">
-            {kpisPln.incomeCount} inflow{kpisPln.incomeCount === 1 ? '' : 's'}
-          </span>
+        <div className="flex items-center justify-between gap-1 text-xs text-[var(--text-secondary)]">
+          <span>Top Category</span>
+          {topCategory && (
+            <Badge tone="neutral">{topCategory.sharePct.toFixed(0)}% of spend</Badge>
+          )}
         </div>
 
-        <div className="text-2xl font-bold text-[var(--positive)]">
-          <MoneyValue
-            amount={toDisplayAmount(kpisPln.realIncome)}
-            currency={displayCurrency}
-          />
-        </div>
+        {topCategory ? (
+          <>
+            <div className="space-y-0.5">
+              <button
+                type="button"
+                onClick={() => onSelectCategory?.(topCategory.category)}
+                className={cn(
+                  'inline-flex items-center gap-1.5 text-left text-xs font-semibold text-[var(--text-secondary)] max-w-full',
+                  onSelectCategory &&
+                    'hover:text-[var(--text-primary)] cursor-pointer transition-colors'
+                )}
+                title="Click to inspect transactions in this category"
+              >
+                <span
+                  className="w-2.5 h-2.5 rounded-full shrink-0"
+                  style={{ backgroundColor: topCategory.color }}
+                />
+                <span className="truncate">{topCategory.category}</span>
+              </button>
+              <div className="text-2xl font-bold text-[var(--text-primary)]">
+                <MoneyValue
+                  amount={toDisplayAmount(topCategory.netExpense)}
+                  currency={displayCurrency}
+                />
+              </div>
+            </div>
 
-        <div className="text-[11px] text-[var(--text-muted)]">
-          Excludes bill splits, refunds &amp; own transfers
-        </div>
+            <div className="text-[11px] text-[var(--text-muted)] flex items-center justify-between gap-2 tabular-nums">
+              <span>
+                {topCategory.txCount} {topCategory.txCount === 1 ? 'entry' : 'entries'}
+              </span>
+              {secondCategory && (
+                <span className="truncate text-right">
+                  #2 {secondCategory.category} ({secondCategory.sharePct.toFixed(0)}%)
+                </span>
+              )}
+            </div>
+          </>
+        ) : (
+          <>
+            <div className="text-lg font-semibold text-[var(--text-muted)]">
+              No spending
+            </div>
+            <div className="text-[11px] text-[var(--text-muted)]">
+              No net expenses in {activeLabel}
+            </div>
+          </>
+        )}
       </Card>
 
-      {/* KPI 3: Net Cashflow & Savings Rate % */}
-      <Card className="p-4 flex flex-col justify-between space-y-2">
-        <div className="flex items-center justify-between text-xs text-[var(--text-secondary)]">
-          <span>Net Cashflow</span>
-          {kpisPln.savingsRatePct !== null && (
-            <Badge tone={kpisPln.savingsRatePct >= 0 ? 'positive' : 'negative'}>
-              {kpisPln.savingsRatePct.toFixed(1)}% saved
-            </Badge>
-          )}
-        </div>
-
-        <div
-          className={cn(
-            'text-2xl font-bold',
-            kpisPln.netCashflow >= 0 ? 'text-[var(--positive)]' : 'text-[var(--negative)]'
-          )}
-        >
-          <MoneyValue
-            amount={toDisplayAmount(kpisPln.netCashflow)}
-            currency={displayCurrency}
-            signed
-          />
-        </div>
-
-        <div className="text-[11px] text-[var(--text-muted)] flex items-center justify-between gap-2">
-          <span>Real Income − Real Net Spend</span>
-          {kpisPln.excludedCount > 0 && (
-            <button
-              type="button"
-              onClick={onViewExcludedInLedger}
-              title="Own transfers, savings moves, and debt IOUs excluded from cashflow"
-              className="text-[10px] text-[var(--text-muted)] hover:text-[var(--text-primary)] underline decoration-dotted cursor-pointer tabular-nums shrink-0"
-            >
-              {kpisPln.excludedCount} ignored
-            </button>
-          )}
-        </div>
-      </Card>
-
-      {/* KPI 4: Fixed vs. Discretionary Spend */}
+      {/* KPI 3: Fixed vs. Flexible Spend */}
       <Card
         className="p-4 flex flex-col justify-between space-y-2"
         title="Recurring bills, subscriptions & housing vs. flexible everyday spending"
@@ -208,6 +218,68 @@ export function ExpenseKpiStrip({
             /mo
           </strong>{' '}
           ({fixedVsDiscretionary.activeRecurringCount} active)
+        </div>
+      </Card>
+
+      {/* KPI 4: PKO Account Flow (strictly scoped to PKO, neutral tone, no fake "% saved" badge) */}
+      <Card
+        className="p-4 flex flex-col justify-between space-y-2"
+        title="PKO checking inflows minus PKO net spending (excludes RSUs, external accounts, and own transfers)"
+      >
+        <div className="flex items-center justify-between gap-1 text-xs text-[var(--text-secondary)]">
+          <span>PKO Account Flow</span>
+          <span className="text-[11px] text-[var(--text-muted)] tabular-nums">
+            {kpisPln.incomeCount} PKO inflow{kpisPln.incomeCount === 1 ? '' : 's'}
+          </span>
+        </div>
+
+        <div
+          className={cn(
+            'text-2xl font-bold',
+            kpisPln.netCashflow > 0
+              ? 'text-[var(--positive)]'
+              : 'text-[var(--text-primary)]'
+          )}
+        >
+          <MoneyValue
+            amount={toDisplayAmount(kpisPln.netCashflow)}
+            currency={displayCurrency}
+            signed
+          />
+        </div>
+
+        <div className="text-[11px] text-[var(--text-muted)] space-y-0.5 tabular-nums">
+          <div>
+            In{' '}
+            <strong className="text-[var(--text-secondary)]">
+              +<MoneyValue
+                amount={toDisplayAmount(kpisPln.realIncome)}
+                currency={displayCurrency}
+                compact
+              />
+            </strong>{' '}
+            · Spend{' '}
+            <strong className="text-[var(--text-secondary)]">
+              −<MoneyValue
+                amount={toDisplayAmount(kpisPln.realNetSpending)}
+                currency={displayCurrency}
+                compact
+              />
+            </strong>
+          </div>
+          <div className="flex items-center justify-between gap-2">
+            <span>PKO account only</span>
+            {kpisPln.excludedCount > 0 && (
+              <button
+                type="button"
+                onClick={onViewExcludedInLedger}
+                title="Own transfers, savings moves, and debt IOUs excluded from spending"
+                className="text-[10px] text-[var(--text-muted)] hover:text-[var(--text-primary)] underline decoration-dotted cursor-pointer shrink-0"
+              >
+                {kpisPln.excludedCount} ignored
+              </button>
+            )}
+          </div>
         </div>
       </Card>
     </div>

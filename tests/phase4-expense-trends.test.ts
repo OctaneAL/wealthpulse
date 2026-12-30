@@ -1,6 +1,6 @@
 import { describe, expect, it } from 'vitest';
 import {
-  computeMonthlyCashflowAndSavingsSeries,
+  computeCategoryStackedMonthlySeries,
   computeWeekdaySpendDistribution,
 } from '../shared/spendingIntelligence';
 import type { ExpenseCategory, PkoTransaction } from '../shared/schemas';
@@ -11,15 +11,14 @@ interface TestTx {
   rawRemittance?: string;
   amount: number;
   direction: PkoTransaction['direction'];
-  category?: ExpenseCategory;
+  category: ExpenseCategory;
   isExcluded: boolean;
   isRecurring?: boolean;
 }
 
-describe('Phase 4 — Monthly Cashflow & Savings Rate Series', () => {
-  it('buckets by purchase date, nets offsets against spending, ignores transfers/excluded, and clamps extreme negative savings rates', () => {
+describe('Phase 4 — Monthly Spending by Category Series (Pure Spending Focus)', () => {
+  it('buckets by purchase date, nets bill-split offsets within category, and ignores income, transfers, and excluded rows', () => {
     const txs: TestTx[] = [
-      // October income + expenses + late-settled Oct 31 card purchase
       {
         bookingDate: '2026-10-10',
         amount: 10000,
@@ -35,7 +34,7 @@ describe('Phase 4 — Monthly Cashflow & Savings Rate Series', () => {
         isExcluded: false,
       },
       {
-        // Purchased Oct 31, booked Nov 2 -> must land in 2026-10 under purchase date basis
+        // Purchased Oct 31, booked Nov 2 -> lands in 2026-10 under purchase date basis
         bookingDate: '2026-11-02',
         rawRemittance: 'Tytuł: ZAKUP KARTĄ Data wykonania: 2026-10-31',
         amount: -600,
@@ -44,7 +43,7 @@ describe('Phase 4 — Monthly Cashflow & Savings Rate Series', () => {
         isExcluded: false,
       },
       {
-        // Dinner split reimbursement -> nets against spending, NOT income
+        // Dinner split reimbursement -> nets against Dining & Coffee spending
         bookingDate: '2026-10-31',
         amount: 100,
         direction: 'offset',
@@ -52,7 +51,6 @@ describe('Phase 4 — Monthly Cashflow & Savings Rate Series', () => {
         isExcluded: false,
       },
       {
-        // Internal transfer + excluded item -> ignored completely
         bookingDate: '2026-10-15',
         amount: -2000,
         direction: 'transfer',
@@ -66,58 +64,19 @@ describe('Phase 4 — Monthly Cashflow & Savings Rate Series', () => {
         category: 'Shopping & Gear',
         isExcluded: true,
       },
-
-      // November: small income (1000), large vacation expense (3500) -> -250% raw, -100% clamped
-      {
-        bookingDate: '2026-11-10',
-        amount: 1000,
-        direction: 'income',
-        category: 'Salary & Income',
-        isExcluded: false,
-      },
-      {
-        bookingDate: '2026-11-18',
-        amount: -3500,
-        direction: 'expense',
-        category: 'Entertainment & Travel',
-        isExcluded: false,
-      },
-
-      // December: spending only, zero income -> savingsRatePct is null
-      {
-        bookingDate: '2026-12-05',
-        amount: -400,
-        direction: 'expense',
-        category: 'Groceries',
-        isExcluded: false,
-      },
     ];
 
-    const series = computeMonthlyCashflowAndSavingsSeries(txs);
-    expect(series).toHaveLength(3);
-
-    const oct = series.find((r) => r.monthKey === '2026-10')!;
-    expect(oct.realIncomePln).toBe(10000);
-    expect(oct.grossSpendingPln).toBe(4100);
-    expect(oct.offsetTotalPln).toBe(100);
-    expect(oct.realNetSpendingPln).toBe(4000);
-    expect(oct.netCashflowPln).toBe(6000);
-    expect(oct.savingsRatePct).toBe(60);
-    expect(oct.savingsRateClampedPct).toBe(60);
-
-    const nov = series.find((r) => r.monthKey === '2026-11')!;
-    expect(nov.realIncomePln).toBe(1000);
-    expect(nov.realNetSpendingPln).toBe(3500);
-    expect(nov.netCashflowPln).toBe(-2500);
-    expect(nov.savingsRatePct).toBe(-250);
-    expect(nov.savingsRateClampedPct).toBe(-100);
-
-    const dec = series.find((r) => r.monthKey === '2026-12')!;
-    expect(dec.realIncomePln).toBe(0);
-    expect(dec.realNetSpendingPln).toBe(400);
-    expect(dec.netCashflowPln).toBe(-400);
-    expect(dec.savingsRatePct).toBeNull();
-    expect(dec.savingsRateClampedPct).toBeNull();
+    const series = computeCategoryStackedMonthlySeries(txs);
+    expect(series.rows).toHaveLength(1);
+    const oct = series.rows[0]!;
+    expect(oct.monthKey).toBe('2026-10');
+    expect(oct.byCategoryPln['Housing & Utilities']).toBe(3500);
+    expect(oct.byCategoryPln['Dining & Coffee']).toBe(500);
+    expect(oct.totalNetSpendingPln).toBe(4000);
+    expect(series.activeCategories).toEqual([
+      'Housing & Utilities',
+      'Dining & Coffee',
+    ]);
   });
 });
 
@@ -126,7 +85,6 @@ describe('Phase 4 — Weekday vs. Weekend Spend Rhythm Distribution', () => {
     // December 2026: 2026-12-01 is Tuesday, 2026-12-31 is Thursday.
     // Tue, Wed, Thu occur 5 times; Mon, Fri, Sat, Sun occur 4 times (total 31 days).
     const txs: TestTx[] = [
-      // Anchor ledger history prior to December so all of Dec 1..31 is tracked
       {
         bookingDate: '2026-11-15',
         amount: -50,
@@ -221,14 +179,11 @@ describe('Phase 4 — Weekday vs. Weekend Spend Rhythm Distribution', () => {
 
     expect(sun.avgDailySpendPln).toBe(50); // 200 / 4 Sundays
 
-    // Weekdays: 23 tracked days (Mon 4 + Tue 5 + Wed 5 + Thu 5 + Fri 4), total spend 250 -> 10.87/day
     expect(everyday.weekdayAvgDailyPln).toBe(10.87);
-    // Weekends: 8 tracked days (Sat 4 + Sun 4), total spend 600 -> 75/day
     expect(everyday.weekendAvgDailyPln).toBe(75);
     expect(everyday.weekendVsWeekdayDeltaPct).toBeGreaterThan(500);
     expect(everyday.peakWeekdayLabel).toBe('Sat');
 
-    // Including fixed bills puts Tuesday on top (3250 / 5 = 650/day)
     const withBills = computeWeekdaySpendDistribution(txs, {
       dateFrom: '2026-12-01',
       dateTo: '2026-12-31',
@@ -240,7 +195,6 @@ describe('Phase 4 — Weekday vs. Weekend Spend Rhythm Distribution', () => {
   });
 
   it('clamps tracked days to [minLedgerDate, todayStr] so pre-backfill and future days do not dilute averages', () => {
-    // History begins mid-month on Monday 2026-12-07, and today is Sunday 2026-12-13 (exact 7-day week)
     const txs: TestTx[] = [
       {
         bookingDate: '2026-12-07',

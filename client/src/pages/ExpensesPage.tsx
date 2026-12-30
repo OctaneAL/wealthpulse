@@ -410,9 +410,9 @@ export function ExpensesPage() {
       {/* Header + Re-Analyze AI + Rules Manager */}
       <div className="flex flex-wrap items-center justify-between gap-3">
         <div>
-          <h1 className="text-xl font-semibold tracking-tight">Expenses &amp; Cashflow</h1>
+          <h1 className="text-xl font-semibold tracking-tight">Expenses</h1>
           <p className="text-xs text-[var(--text-secondary)] mt-0.5">
-            PKO Bank Polski PSD2 ledger · Purchase-date analytics · Live card holds &amp; bill-split netting
+            PKO Bank Polski spending analytics · Purchase-date tracking · Live card holds &amp; bill-split netting
           </p>
         </div>
 
@@ -573,10 +573,12 @@ export function ExpensesPage() {
           <ExpenseKpiStrip
             activeLabel={periodWindow.activeLabel}
             kpisPln={kpisPln}
+            categoryBreakdownPln={categoryBreakdownPln}
             fixedVsDiscretionary={recurringIntelligence.fixedVsDiscretionary}
             displayCurrency={displayCurrency}
             toDisplayAmount={toDisplayAmount}
             privacyBlur={privacyBlur}
+            onSelectCategory={handleDrillDownCategory}
             onViewExcludedInLedger={() => {
               setModeFilter('excluded');
               setLedgerView('list');

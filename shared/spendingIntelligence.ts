@@ -12,5 +12,11 @@ export {
   type CalendarHeatmapDayCell,
   type MonthlySpendHeatmapResult,
   computeMonthlySpendHeatmap,
+  type MonthlyCashflowSavingsRow,
+  computeMonthlyCashflowAndSavingsSeries,
+  type WeekdayShortLabel,
+  type WeekdaySpendBucket,
+  type WeekdaySpendDistributionResult,
+  computeWeekdaySpendDistribution,
 } from './expenseAnalytics';
 export * from './wealthBridges';

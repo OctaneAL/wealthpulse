@@ -619,6 +619,9 @@ export function ExpensesPage() {
                     todayStr={todayWarsaw}
                     displayCurrency={displayCurrency}
                     toDisplayAmount={toDisplayAmount}
+                    periodDateFrom={periodWindow.dateFrom}
+                    periodDateTo={periodWindow.dateTo}
+                    periodLabel={periodWindow.activeLabel}
                   />
                 </div>
               </div>

@@ -1431,3 +1431,368 @@ export function computeMonthlySpendHeatmap(
     cells,
   };
 }
+
+// ============================================================================
+// Monthly Income vs. Net Spending & Savings Rate % Series
+// ============================================================================
+
+export interface MonthlyCashflowSavingsRow {
+  monthKey: string;
+  monthLabel: string;
+  shortLabel: string;
+  realIncomePln: number;
+  grossSpendingPln: number;
+  offsetTotalPln: number;
+  realNetSpendingPln: number;
+  netCashflowPln: number;
+  savingsRatePct: number | null;
+  savingsRateClampedPct: number | null;
+}
+
+export function computeMonthlyCashflowAndSavingsSeries(
+  transactions: readonly (Pick<
+    PkoTransaction,
+    'bookingDate' | 'amount' | 'direction' | 'isExcluded'
+  > &
+    Partial<Pick<PkoTransaction, 'valueDate' | 'rawRemittance'>>)[],
+  options?: { dateBasis?: ExpenseDateBasis }
+): MonthlyCashflowSavingsRow[] {
+  const dateBasis: ExpenseDateBasis = options?.dateBasis ?? 'purchase';
+  const monthBuckets = new Map<
+    string,
+    { income: number; grossExpense: number; offset: number }
+  >();
+
+  for (const tx of transactions) {
+    if (tx.isExcluded || tx.direction === 'transfer') continue;
+    const effDate = getEffectiveTxDate(tx, dateBasis);
+    if (!isValidDateString(effDate)) continue;
+
+    const mKey = effDate.slice(0, 7);
+    let bucket = monthBuckets.get(mKey);
+    if (!bucket) {
+      bucket = { income: 0, grossExpense: 0, offset: 0 };
+      monthBuckets.set(mKey, bucket);
+    }
+
+    const amt = Math.abs(Number(tx.amount) || 0);
+    if (tx.direction === 'income') {
+      bucket.income += amt;
+    } else if (tx.direction === 'expense') {
+      bucket.grossExpense += amt;
+    } else if (tx.direction === 'offset') {
+      bucket.offset += amt;
+    }
+  }
+
+  const rows: MonthlyCashflowSavingsRow[] = [];
+  for (const [mKey, b] of Array.from(monthBuckets.entries()).sort((a, b) =>
+    a[0].localeCompare(b[0])
+  )) {
+    const realIncomePln = Number(b.income.toFixed(2));
+    const grossSpendingPln = Number(b.grossExpense.toFixed(2));
+    const offsetTotalPln = Number(b.offset.toFixed(2));
+    const realNetSpendingPln = Number(
+      Math.max(0, b.grossExpense - b.offset).toFixed(2)
+    );
+    const netCashflowPln = Number(
+      (realIncomePln - realNetSpendingPln).toFixed(2)
+    );
+    const savingsRatePct =
+      realIncomePln > 0.005
+        ? Number(
+            (((realIncomePln - realNetSpendingPln) / realIncomePln) * 100).toFixed(1)
+          )
+        : null;
+    const savingsRateClampedPct =
+      savingsRatePct !== null
+        ? Math.max(-100, Math.min(100, savingsRatePct))
+        : null;
+
+    rows.push({
+      monthKey: mKey,
+      monthLabel: formatDisplayDate(`${mKey}-01`, 'monthYear'),
+      shortLabel: formatDisplayDate(`${mKey}-01`, 'axis'),
+      realIncomePln,
+      grossSpendingPln,
+      offsetTotalPln,
+      realNetSpendingPln,
+      netCashflowPln,
+      savingsRatePct,
+      savingsRateClampedPct,
+    });
+  }
+
+  return rows;
+}
+
+// ============================================================================
+// Weekday vs. Weekend (Mon–Sun) Spend Rhythm Distribution
+// ============================================================================
+
+export type WeekdayShortLabel = 'Mon' | 'Tue' | 'Wed' | 'Thu' | 'Fri' | 'Sat' | 'Sun';
+
+const WEEKDAY_LABELS_MON0: readonly WeekdayShortLabel[] = [
+  'Mon',
+  'Tue',
+  'Wed',
+  'Thu',
+  'Fri',
+  'Sat',
+  'Sun',
+];
+
+const FIXED_RHYTHM_CATEGORIES = new Set<ExpenseCategory>([
+  'Housing & Utilities',
+  'Taxes & Fees',
+  'Subscriptions & Digital',
+]);
+
+export interface WeekdaySpendBucket {
+  weekdayMon0: number;
+  label: WeekdayShortLabel;
+  isWeekend: boolean;
+  trackedDays: number;
+  activeSpendDays: number;
+  totalNetSpendPln: number;
+  avgDailySpendPln: number;
+  sharePct: number;
+  txCount: number;
+}
+
+export interface WeekdaySpendDistributionResult {
+  buckets: WeekdaySpendBucket[];
+  trackedTotalDays: number;
+  totalNetSpendPln: number;
+  weekdayAvgDailyPln: number;
+  weekendAvgDailyPln: number;
+  weekendVsWeekdayDeltaPct: number | null;
+  peakWeekdayLabel: WeekdayShortLabel | null;
+  fixedBillsInWindowPln: number;
+}
+
+export function computeWeekdaySpendDistribution(
+  allTransactions: readonly (Pick<
+    PkoTransaction,
+    'bookingDate' | 'amount' | 'direction' | 'isExcluded'
+  > &
+    Partial<
+      Pick<
+        PkoTransaction,
+        'category' | 'isRecurring' | 'valueDate' | 'rawRemittance'
+      >
+    >)[],
+  options: {
+    dateFrom?: string | null;
+    dateTo?: string | null;
+    todayStr: string;
+    dateBasis?: ExpenseDateBasis;
+    excludeFixedBills?: boolean;
+  }
+): WeekdaySpendDistributionResult {
+  const dateBasis: ExpenseDateBasis = options.dateBasis ?? 'purchase';
+  const excludeFixedBills = options.excludeFixedBills ?? false;
+
+  const emptyBuckets = (): WeekdaySpendBucket[] =>
+    WEEKDAY_LABELS_MON0.map((label, idx) => ({
+      weekdayMon0: idx,
+      label,
+      isWeekend: idx >= 5,
+      trackedDays: 0,
+      activeSpendDays: 0,
+      totalNetSpendPln: 0,
+      avgDailySpendPln: 0,
+      sharePct: 0,
+      txCount: 0,
+    }));
+
+  let minLedgerDate: string | null = null;
+  let maxLedgerDate: string | null = null;
+
+  for (const tx of allTransactions) {
+    const d = getEffectiveTxDate(tx, dateBasis);
+    if (!isValidDateString(d)) continue;
+    if (!minLedgerDate || d < minLedgerDate) minLedgerDate = d;
+    if (!maxLedgerDate || d > maxLedgerDate) maxLedgerDate = d;
+  }
+
+  if (!minLedgerDate || !maxLedgerDate) {
+    return {
+      buckets: emptyBuckets(),
+      trackedTotalDays: 0,
+      totalNetSpendPln: 0,
+      weekdayAvgDailyPln: 0,
+      weekendAvgDailyPln: 0,
+      weekendVsWeekdayDeltaPct: null,
+      peakWeekdayLabel: null,
+      fixedBillsInWindowPln: 0,
+    };
+  }
+
+  const requestedStart =
+    options.dateFrom && isValidDateString(options.dateFrom)
+      ? options.dateFrom
+      : minLedgerDate;
+  const requestedEnd =
+    options.dateTo && isValidDateString(options.dateTo)
+      ? options.dateTo
+      : maxLedgerDate;
+
+  const effStart =
+    minLedgerDate > requestedStart && minLedgerDate <= requestedEnd
+      ? minLedgerDate
+      : requestedStart;
+
+  // Cap end at todayStr unless there is an explicit transaction dated later inside requestedEnd
+  let maxTxInWindow: string | null = null;
+  for (const tx of allTransactions) {
+    const d = getEffectiveTxDate(tx, dateBasis);
+    if (d >= effStart && d <= requestedEnd) {
+      if (!maxTxInWindow || d > maxTxInWindow) maxTxInWindow = d;
+    }
+  }
+  const latestTrackedCap =
+    maxTxInWindow && maxTxInWindow > options.todayStr
+      ? maxTxInWindow
+      : options.todayStr;
+  const effEnd =
+    requestedEnd > latestTrackedCap ? latestTrackedCap : requestedEnd;
+
+  if (effStart > effEnd) {
+    return {
+      buckets: emptyBuckets(),
+      trackedTotalDays: 0,
+      totalNetSpendPln: 0,
+      weekdayAvgDailyPln: 0,
+      weekendAvgDailyPln: 0,
+      weekendVsWeekdayDeltaPct: null,
+      peakWeekdayLabel: null,
+      fixedBillsInWindowPln: 0,
+    };
+  }
+
+  const perDate = new Map<
+    string,
+    { gross: number; offset: number; txCount: number }
+  >();
+  let fixedBillsInWindowPln = 0;
+
+  for (const tx of allTransactions) {
+    if (tx.isExcluded || tx.direction === 'transfer' || tx.direction === 'income') {
+      continue;
+    }
+    const d = getEffectiveTxDate(tx, dateBasis);
+    if (d < effStart || d > effEnd) continue;
+
+    const amt = Math.abs(Number(tx.amount) || 0);
+    const isFixedBill =
+      Boolean(tx.isRecurring) ||
+      (tx.category !== undefined && FIXED_RHYTHM_CATEGORIES.has(tx.category));
+
+    if (isFixedBill) {
+      if (tx.direction === 'expense') fixedBillsInWindowPln += amt;
+      else if (tx.direction === 'offset') fixedBillsInWindowPln -= amt;
+      if (excludeFixedBills) continue;
+    }
+
+    let entry = perDate.get(d);
+    if (!entry) {
+      entry = { gross: 0, offset: 0, txCount: 0 };
+      perDate.set(d, entry);
+    }
+    entry.txCount++;
+    if (tx.direction === 'expense') entry.gross += amt;
+    else if (tx.direction === 'offset') entry.offset += amt;
+  }
+
+  const rawBuckets = emptyBuckets();
+  const totalSpanDays = diffCalendarDays(effStart, effEnd) + 1;
+
+  for (let offset = 0; offset < totalSpanDays && offset < 4000; offset++) {
+    const dStr = addDaysToDateString(effStart, offset);
+    const utcDay = new Date(`${dStr}T12:00:00Z`).getUTCDay();
+    const weekdayMon0 = (utcDay + 6) % 7;
+    const b = rawBuckets[weekdayMon0];
+    b.trackedDays++;
+
+    const dayEntry = perDate.get(dStr);
+    if (dayEntry) {
+      const dayNet = Math.max(0, dayEntry.gross - dayEntry.offset);
+      b.totalNetSpendPln += dayNet;
+      b.txCount += dayEntry.txCount;
+      if (dayNet > 0.005) {
+        b.activeSpendDays++;
+      }
+    }
+  }
+
+  const grandTotal = rawBuckets.reduce((s, b) => s + b.totalNetSpendPln, 0);
+  let peakBucket: WeekdaySpendBucket | null = null;
+
+  const buckets: WeekdaySpendBucket[] = rawBuckets.map((b) => {
+    const totalNetSpendPln = Number(b.totalNetSpendPln.toFixed(2));
+    const avgDailySpendPln =
+      b.trackedDays > 0
+        ? Number((b.totalNetSpendPln / b.trackedDays).toFixed(2))
+        : 0;
+    const sharePct =
+      grandTotal > 0
+        ? Number(((b.totalNetSpendPln / grandTotal) * 100).toFixed(1))
+        : 0;
+
+    const finalized: WeekdaySpendBucket = {
+      ...b,
+      totalNetSpendPln,
+      avgDailySpendPln,
+      sharePct,
+    };
+
+    if (
+      avgDailySpendPln > 0.005 &&
+      (!peakBucket || avgDailySpendPln > peakBucket.avgDailySpendPln)
+    ) {
+      peakBucket = finalized;
+    }
+
+    return finalized;
+  });
+
+  const weekdayTracked = buckets
+    .slice(0, 5)
+    .reduce((s, b) => s + b.trackedDays, 0);
+  const weekdaySpend = buckets
+    .slice(0, 5)
+    .reduce((s, b) => s + b.totalNetSpendPln, 0);
+  const weekdayAvgDailyPln =
+    weekdayTracked > 0 ? Number((weekdaySpend / weekdayTracked).toFixed(2)) : 0;
+
+  const weekendTracked = buckets
+    .slice(5, 7)
+    .reduce((s, b) => s + b.trackedDays, 0);
+  const weekendSpend = buckets
+    .slice(5, 7)
+    .reduce((s, b) => s + b.totalNetSpendPln, 0);
+  const weekendAvgDailyPln =
+    weekendTracked > 0 ? Number((weekendSpend / weekendTracked).toFixed(2)) : 0;
+
+  const weekendVsWeekdayDeltaPct =
+    weekdayAvgDailyPln > 0.005 && weekendTracked > 0
+      ? Number(
+          (
+            ((weekendAvgDailyPln - weekdayAvgDailyPln) / weekdayAvgDailyPln) *
+            100
+          ).toFixed(1)
+        )
+      : null;
+
+  return {
+    buckets,
+    trackedTotalDays: buckets.reduce((s, b) => s + b.trackedDays, 0),
+    totalNetSpendPln: Number(grandTotal.toFixed(2)),
+    weekdayAvgDailyPln,
+    weekendAvgDailyPln,
+    weekendVsWeekdayDeltaPct,
+    peakWeekdayLabel: (peakBucket as WeekdaySpendBucket | null)?.label ?? null,
+    fixedBillsInWindowPln: Number(Math.max(0, fixedBillsInWindowPln).toFixed(2)),
+  };
+}

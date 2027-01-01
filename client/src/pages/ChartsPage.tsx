@@ -16,23 +16,16 @@ import {
   YAxis,
 } from 'recharts';
 import {
-  Calendar,
-  Globe2,
-  Layers,
-  MessageSquareText,
   Sparkles,
   TrendingUp,
   X,
 } from 'lucide-react';
 import {
-  buildAllocationDriftSeries,
   buildMonthlyVelocitySeries,
   buildTimelineSeries,
-  computeCurrencyExposure,
   computeRangeAttributionSummary,
   filterMonthlyVelocityForRange,
   sortSnapshotsAsc,
-  type AllocationDriftPoint,
   type RangeAccountAttributionItem,
   type TimelineChartPoint,
   type TimeRangeKey,
@@ -44,29 +37,6 @@ import { useWealth } from '../context/WealthContext';
 import { cn } from '../lib/utils';
 
 const RANGES: TimeRangeKey[] = ['30D', '90D', '6M', '1Y', 'ALL'];
-
-const PILLAR_SERIES = [
-  { key: 'liquid', pctKey: 'liquidPct', label: 'Liquid', color: '#38bdf8' },
-  { key: 'investment', pctKey: 'investmentPct', label: 'Investments', color: '#fbbf24' },
-  { key: 'blocked', pctKey: 'blockedPct', label: 'Blocked', color: '#94a3b8' },
-] as const;
-
-const CURRENCY_SERIES = [
-  { key: 'PLN', pctKey: 'PLNPct', label: 'PLN', color: '#10b981' },
-  { key: 'USD', pctKey: 'USDPct', label: 'USD', color: '#38bdf8' },
-  { key: 'EUR', pctKey: 'EURPct', label: 'EUR', color: '#fbbf24' },
-  { key: 'UAH', pctKey: 'UAHPct', label: 'UAH', color: '#14b8a6' },
-] as const;
-
-const CURRENCY_COLORS: Record<string, string> = {
-  PLN: '#10b981',
-  USD: '#38bdf8',
-  EUR: '#fbbf24',
-  UAH: '#14b8a6',
-};
-
-type DriftDimension = 'pillar' | 'currency';
-type DriftScaleMode = 'absolute' | 'share';
 
 export function ChartsPage() {
   const {
@@ -90,8 +60,6 @@ export function ChartsPage() {
     investment: true,
     blocked: false,
   });
-  const [driftDimension, setDriftDimension] = useState<DriftDimension>('pillar');
-  const [driftScale, setDriftScale] = useState<DriftScaleMode>('share');
   const [highlightedEventDate, setHighlightedEventDate] = useState<string | null>(null);
 
   // Support global Cmd/Ctrl+K jump to a specific snapshot (?highlight=YYYY-MM-DD)
@@ -107,7 +75,6 @@ export function ChartsPage() {
 
   const todayWarsaw = useMemo(() => getTodayInTimeZone('Europe/Warsaw'), []);
   const sortedSnapshots = useMemo(() => sortSnapshotsAsc(snapshots), [snapshots]);
-  const latestSnapshot = sortedSnapshots[sortedSnapshots.length - 1] ?? null;
 
   const rangeAttribution = useMemo(
     () =>
@@ -132,27 +99,6 @@ export function ChartsPage() {
         showForecast
       ),
     [accounts, baseCurrency, fx.rates, range, showForecast, sortedSnapshots]
-  );
-
-  const allocationDriftData = useMemo(
-    () =>
-      buildAllocationDriftSeries(
-        sortedSnapshots,
-        accounts,
-        baseCurrency,
-        fx.rates,
-        range
-      ),
-    [accounts, baseCurrency, fx.rates, range, sortedSnapshots]
-  );
-
-  const timelineEvents = useMemo(
-    () =>
-      timelineData.filter(
-        (pt): pt is TimelineChartPoint & { note: string; netWorth: number } =>
-          !pt.isForecast && Boolean(pt.note) && typeof pt.netWorth === 'number'
-      ),
-    [timelineData]
   );
 
   const highlightedPoint = useMemo(
@@ -248,11 +194,6 @@ export function ChartsPage() {
     [allMonthlyVelocity, range, sortedSnapshots]
   );
 
-  const currencyExposure = useMemo(
-    () => computeCurrencyExposure(latestSnapshot, accounts, baseCurrency, fx.rates),
-    [accounts, baseCurrency, fx.rates, latestSnapshot]
-  );
-
   const waterfallAccounts = useMemo(
     () =>
       rangeAttribution.perAccount
@@ -286,15 +227,13 @@ export function ChartsPage() {
   const maskAxis = (val: number) =>
     privacyBlur ? '•••' : formatMoney(val, baseCurrency, { compact: true, decimals: 0 });
 
-  const maskPctAxis = (val: number) => (privacyBlur ? '••%' : `${Math.round(val)}%`);
-
   if (sortedSnapshots.length === 0) {
     return (
       <div className="space-y-6">
         <div>
           <h1 className="text-xl font-semibold tracking-tight">Wealth Analytics</h1>
           <p className="text-xs text-[var(--text-secondary)] mt-0.5">
-            Portfolio growth · Allocation &amp; currency history · Account breakdown
+            Portfolio growth · Monthly savings · Account breakdown
           </p>
         </div>
         <Card className="p-10 text-center text-xs text-[var(--text-muted)]">
@@ -304,16 +243,13 @@ export function ChartsPage() {
     );
   }
 
-  const latestDriftPoint =
-    allocationDriftData[allocationDriftData.length - 1] ?? null;
-
   return (
     <div className="space-y-6">
       <div className="flex flex-wrap items-center justify-between gap-3">
         <div>
           <h1 className="text-xl font-semibold tracking-tight">Wealth Analytics</h1>
           <p className="text-xs text-[var(--text-secondary)] mt-0.5">
-            Portfolio growth · Allocation &amp; currency history · Account breakdown
+            Portfolio growth · Monthly savings · Account breakdown
           </p>
         </div>
 
@@ -718,303 +654,40 @@ export function ChartsPage() {
           </ResponsiveContainer>
         </div>
 
-        {/* Event Timeline Strip Below Chart */}
-        {(timelineEvents.length > 0 || highlightedPoint) && (
-          <div className="pt-3 border-t border-[var(--border-subtle)] space-y-2.5">
-            {timelineEvents.length > 0 && (
-              <>
-                <div className="flex items-center gap-1.5 text-[11px] font-medium text-[var(--text-secondary)]">
-                  <MessageSquareText className="w-3.5 h-3.5 text-[var(--accent-primary)]" />
-                  <span>Annotated Snapshot Events ({timelineEvents.length})</span>
-                </div>
-
-                <div className="flex flex-wrap gap-1.5">
-                  {timelineEvents.map((ev) => {
-                    const isSelected = highlightedEventDate === ev.date;
-                    return (
-                      <button
-                        key={ev.date}
-                        type="button"
-                        onMouseEnter={() => setHighlightedEventDate(ev.date)}
-                        onClick={() =>
-                          setHighlightedEventDate((curr) =>
-                            curr === ev.date ? null : ev.date
-                          )
-                        }
-                        className={cn(
-                          'inline-flex items-center gap-1.5 px-2.5 py-1 rounded-lg text-xs border transition-colors cursor-pointer max-w-[260px]',
-                          isSelected
-                            ? 'bg-[var(--accent-primary-soft)] text-[var(--accent-primary)] border-transparent font-medium'
-                            : 'bg-[var(--bg-elevated)] text-[var(--text-secondary)] hover:text-[var(--text-primary)] border-[var(--border-subtle)]'
-                        )}
-                      >
-                        <Calendar className="w-3 h-3 shrink-0" />
-                        <span className="font-mono-num text-[11px] shrink-0">
-                          {formatDisplayDate(ev.date, 'short')}
-                        </span>
-                        <span className="truncate">{ev.note}</span>
-                      </button>
-                    );
-                  })}
-                </div>
-              </>
-            )}
-
-            {highlightedPoint && (
-              <div className="wp-panel px-3.5 py-2.5 flex flex-wrap items-center justify-between gap-2 text-xs">
-                <div>
-                  <span className="font-semibold text-[var(--text-primary)] mr-2">
-                    {formatDisplayDate(highlightedPoint.date)}:
-                  </span>
-                  <span className="text-[var(--text-secondary)]">
-                    {highlightedPoint.note || 'Highlighted snapshot'}
-                  </span>
-                </div>
-                <div className="flex items-center gap-2.5">
-                  <span className="font-mono-num font-semibold text-[var(--accent-primary)]">
-                    <MoneyValue
-                      amount={highlightedPoint.netWorth}
-                      currency={baseCurrency}
-                    />
-                  </span>
-                  <button
-                    type="button"
-                    onClick={() => setHighlightedEventDate(null)}
-                    aria-label="Clear highlighted snapshot"
-                    className="p-0.5 text-[var(--text-muted)] hover:text-[var(--text-primary)] cursor-pointer"
-                  >
-                    <X className="w-3.5 h-3.5" />
-                  </button>
-                </div>
+        {/* Highlighted Snapshot Banner (when jumped to via Command Palette search) */}
+        {highlightedPoint && (
+          <div className="pt-3 border-t border-[var(--border-subtle)]">
+            <div className="wp-panel px-3.5 py-2.5 flex flex-wrap items-center justify-between gap-2 text-xs">
+              <div>
+                <span className="font-semibold text-[var(--text-primary)] mr-2">
+                  {formatDisplayDate(highlightedPoint.date)}:
+                </span>
+                <span className="text-[var(--text-secondary)]">
+                  {highlightedPoint.note || 'Highlighted snapshot'}
+                </span>
               </div>
-            )}
+              <div className="flex items-center gap-2.5">
+                <span className="font-mono-num font-semibold text-[var(--accent-primary)]">
+                  <MoneyValue
+                    amount={highlightedPoint.netWorth}
+                    currency={baseCurrency}
+                  />
+                </span>
+                <button
+                  type="button"
+                  onClick={() => setHighlightedEventDate(null)}
+                  aria-label="Clear highlighted snapshot"
+                  className="p-0.5 text-[var(--text-muted)] hover:text-[var(--text-primary)] cursor-pointer"
+                >
+                  <X className="w-3.5 h-3.5" />
+                </button>
+              </div>
+            </div>
           </div>
         )}
       </Card>
 
-      {/* 2. Stacked Pillar & Currency Allocation History */}
-      <Card className="p-5 space-y-4">
-        <div className="flex flex-wrap items-center justify-between gap-3">
-          <div>
-            <h2 className="text-sm font-semibold flex items-center gap-2">
-              {driftDimension === 'pillar' ? (
-                <Layers className="w-4 h-4 text-[var(--accent-primary)]" />
-              ) : (
-                <Globe2 className="w-4 h-4 text-[var(--accent-primary)]" />
-              )}
-              <span>
-                {driftDimension === 'pillar'
-                  ? 'Pillar Allocation Over Time'
-                  : 'Currency Mix Over Time'}
-              </span>
-            </h2>
-            <p className="text-xs text-[var(--text-secondary)] mt-0.5">
-              How your {driftDimension === 'pillar' ? 'Liquid, Investment & Blocked balance mix' : 'PLN, USD, EUR & UAH mix'} evolved across {range}
-            </p>
-          </div>
-
-          <div className="flex flex-wrap items-center gap-2">
-            {/* By Pillar | By Currency toggle */}
-            <div className="flex items-center gap-1 p-0.5 rounded-lg bg-[var(--bg-elevated)] border border-[var(--border-subtle)] text-xs">
-              <button
-                type="button"
-                onClick={() => setDriftDimension('pillar')}
-                className={cn(
-                  'px-2.5 py-1 font-medium rounded-md cursor-pointer transition-colors',
-                  driftDimension === 'pillar'
-                    ? 'bg-[var(--bg-surface)] text-[var(--text-primary)]'
-                    : 'text-[var(--text-muted)] hover:text-[var(--text-primary)]'
-                )}
-              >
-                By Pillar
-              </button>
-              <button
-                type="button"
-                onClick={() => setDriftDimension('currency')}
-                className={cn(
-                  'px-2.5 py-1 font-medium rounded-md cursor-pointer transition-colors',
-                  driftDimension === 'currency'
-                    ? 'bg-[var(--bg-surface)] text-[var(--text-primary)]'
-                    : 'text-[var(--text-muted)] hover:text-[var(--text-primary)]'
-                )}
-              >
-                By Currency
-              </button>
-            </div>
-
-            {/* 100% Share | Absolute toggle */}
-            <div className="flex items-center gap-1 p-0.5 rounded-lg bg-[var(--bg-elevated)] border border-[var(--border-subtle)] text-xs">
-              <button
-                type="button"
-                onClick={() => setDriftScale('share')}
-                className={cn(
-                  'px-2.5 py-1 font-medium rounded-md cursor-pointer transition-colors',
-                  driftScale === 'share'
-                    ? 'bg-[var(--bg-surface)] text-[var(--text-primary)]'
-                    : 'text-[var(--text-muted)] hover:text-[var(--text-primary)]'
-                )}
-              >
-                100% Share
-              </button>
-              <button
-                type="button"
-                onClick={() => setDriftScale('absolute')}
-                className={cn(
-                  'px-2.5 py-1 font-medium rounded-md cursor-pointer transition-colors',
-                  driftScale === 'absolute'
-                    ? 'bg-[var(--bg-surface)] text-[var(--text-primary)]'
-                    : 'text-[var(--text-muted)] hover:text-[var(--text-primary)]'
-                )}
-              >
-                Absolute ({baseCurrency})
-              </button>
-            </div>
-          </div>
-        </div>
-
-        <div className="h-[260px] w-full">
-          <ResponsiveContainer width="100%" height="100%">
-            <AreaChart
-              data={allocationDriftData}
-              margin={{ top: 10, right: 16, left: 6, bottom: 4 }}
-            >
-              <CartesianGrid stroke="var(--chart-grid)" strokeDasharray="3 3" vertical={false} />
-              <XAxis
-                dataKey="epochMs"
-                type="number"
-                scale="time"
-                domain={['dataMin', 'dataMax']}
-                tickFormatter={(ms: number) =>
-                  formatDisplayDate(
-                    utcNoonMsToDate(ms),
-                    range === '30D' || range === '90D' ? 'short' : 'axis'
-                  )
-                }
-                stroke="var(--chart-axis)"
-                fontSize={11}
-                tickLine={false}
-                axisLine={false}
-                minTickGap={36}
-              />
-              <YAxis
-                domain={driftScale === 'share' ? [0, 100] : ['auto', 'auto']}
-                tickFormatter={driftScale === 'share' ? maskPctAxis : maskAxis}
-                stroke="var(--chart-axis)"
-                fontSize={11}
-                tickLine={false}
-                axisLine={false}
-                width={68}
-              />
-              <Tooltip
-                content={({ active, payload }) => {
-                  if (!active || !payload || payload.length === 0) return null;
-                  const pt = payload[0].payload as AllocationDriftPoint;
-                  const activeDefs =
-                    driftDimension === 'pillar' ? PILLAR_SERIES : CURRENCY_SERIES;
-                  return (
-                    <div className="wp-card p-3 text-xs space-y-1.5 shadow-xl min-w-[210px]">
-                      <div className="font-semibold pb-1 border-b border-[var(--border-subtle)]">
-                        {formatDisplayDate(pt.date)}
-                      </div>
-                      {activeDefs.map((s) => {
-                        const absVal = pt[s.key];
-                        const pctVal = pt[s.pctKey];
-                        if (absVal <= 0 && pctVal <= 0) return null;
-                        return (
-                          <div key={s.key} className="flex items-center justify-between gap-4">
-                            <span className="inline-flex items-center gap-1.5 text-[var(--text-secondary)]">
-                              <span
-                                className="w-2 h-2 rounded-full"
-                                style={{ backgroundColor: s.color }}
-                              />
-                              <span>{s.label}</span>
-                            </span>
-                            <span className="font-mono-num font-medium">
-                              <MoneyValue amount={absVal} currency={baseCurrency} compact />{' '}
-                              <span className="text-[var(--text-muted)]">
-                                ({pctVal.toFixed(1)}%)
-                              </span>
-                            </span>
-                          </div>
-                        );
-                      })}
-                    </div>
-                  );
-                }}
-              />
-              {(driftDimension === 'pillar' ? PILLAR_SERIES : CURRENCY_SERIES).map((s) => (
-                <Area
-                  key={s.key}
-                  type="monotone"
-                  stackId="drift"
-                  dataKey={driftScale === 'share' ? s.pctKey : s.key}
-                  stroke={s.color}
-                  strokeWidth={1.5}
-                  fill={s.color}
-                  fillOpacity={0.28}
-                  dot={false}
-                  isAnimationActive={false}
-                />
-              ))}
-            </AreaChart>
-          </ResponsiveContainer>
-        </div>
-
-        {/* Latest Snapshot Legend Summary */}
-        {latestDriftPoint && (
-          <div className="grid grid-cols-2 sm:grid-cols-4 gap-2.5 pt-2 border-t border-[var(--border-subtle)]">
-            {driftDimension === 'pillar'
-              ? PILLAR_SERIES.map((s) => (
-                  <div
-                    key={s.key}
-                    className="wp-panel px-3 py-2 flex items-center justify-between gap-2 text-xs"
-                  >
-                    <span className="inline-flex items-center gap-2 text-[var(--text-secondary)]">
-                      <span
-                        className="w-2.5 h-2.5 rounded-full shrink-0"
-                        style={{ backgroundColor: s.color }}
-                      />
-                      <span>{s.label}</span>
-                    </span>
-                    <span className="font-mono-num font-semibold">
-                      {privacyBlur ? '••%' : `${latestDriftPoint[s.pctKey].toFixed(1)}%`}
-                    </span>
-                  </div>
-                ))
-              : currencyExposure.map((item) => (
-                  <div
-                    key={item.currency}
-                    className="wp-panel px-3 py-2 flex items-center justify-between gap-2 text-xs"
-                  >
-                    <div className="flex items-center gap-2">
-                      <span
-                        className="w-2.5 h-2.5 rounded-full shrink-0"
-                        style={{
-                          backgroundColor: CURRENCY_COLORS[item.currency] ?? '#10b981',
-                        }}
-                      />
-                      <div>
-                        <div className="font-semibold">{item.currency}</div>
-                        <div className="text-[10px] text-[var(--text-muted)] font-mono-num">
-                          <MoneyValue amount={item.nativeAmount} currency={item.currency} />
-                        </div>
-                      </div>
-                    </div>
-                    <div className="text-right font-mono-num">
-                      <div className="font-semibold">
-                        {privacyBlur ? '••%' : `${item.percentage.toFixed(1)}%`}
-                      </div>
-                      <div className="text-[10px] text-[var(--text-muted)]">
-                        <MoneyValue amount={item.baseAmount} currency={baseCurrency} compact />
-                      </div>
-                    </div>
-                  </div>
-                ))}
-          </div>
-        )}
-      </Card>
-
-      {/* 3. Monthly Wealth Changes */}
+      {/* 2. Monthly Wealth Changes */}
       <Card className="p-5 space-y-4">
         <div className="flex flex-wrap items-center justify-between gap-2">
           <div>
@@ -1144,7 +817,7 @@ export function ChartsPage() {
         )}
       </Card>
 
-      {/* 4. Account Growth Breakdown */}
+      {/* 3. Account Growth Breakdown */}
       <Card className="p-5 space-y-4">
         <div className="flex flex-wrap items-center justify-between gap-3">
           <div>

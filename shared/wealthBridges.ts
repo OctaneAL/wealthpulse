@@ -496,11 +496,11 @@ export function computeWealthSpendingBridge(params: {
 
   let explanation: string;
   if (Math.abs(nonPkoDeltaBase) <= alignmentThreshold) {
-    explanation = `Closely aligned — PKO net cashflow (${startSnap.date} → ${endSnap.date}) accounts for nearly all FX-adjusted wealth change.`;
+    explanation = `Closely aligned — PKO net cashflow (${startSnap.date} → ${endSnap.date}) accounts for nearly all wealth change.`;
   } else if (nonPkoDeltaBase > 0) {
-    explanation = `Real wealth grew above PKO cashflow — driven by investment market returns, non-PKO inflows (USD/EUR/RSUs), or cash savings (${startSnap.date} → ${endSnap.date}).`;
+    explanation = `Net worth grew above PKO cashflow — driven by investments, RSUs, or non-PKO accounts (${startSnap.date} → ${endSnap.date}).`;
   } else {
-    explanation = `Real wealth trailed PKO cashflow — attributable to investment market pullbacks, non-PKO/cash spending, or pending card holds (${startSnap.date} → ${endSnap.date}).`;
+    explanation = `Net worth trailed PKO cashflow — driven by market pullbacks, non-PKO spending, or pending card holds (${startSnap.date} → ${endSnap.date}).`;
   }
 
   return {

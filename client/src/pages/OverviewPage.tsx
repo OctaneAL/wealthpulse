@@ -18,7 +18,6 @@ import {
 } from '@shared/analytics';
 import { formatDisplayDate, getTodayInTimeZone } from '@shared/dates';
 import {
-  computeFxAttribution,
   computeSnapshotValuation,
   convertCurrency,
   formatMoney,
@@ -29,7 +28,6 @@ import { computeLiquidRunway } from '@shared/wealthBridges';
 import type { Pillar, Snapshot } from '@shared/schemas';
 import { WealthSpendingBridgeCard } from '../components/expenses/WealthSpendingBridgeCard';
 import {
-  AttributionBadges,
   Badge,
   Button,
   Card,
@@ -424,35 +422,28 @@ export function OverviewPage() {
               </div>
 
               {attr ? (
-                <>
-                  <div>
-                    <div
-                      className={cn(
-                        'text-lg font-semibold',
-                        attr.totalNetWorthDelta >= 0
-                          ? 'text-[var(--positive)]'
-                          : 'text-[var(--negative)]'
-                      )}
-                    >
-                      <MoneyValue
-                        amount={attr.totalNetWorthDelta}
-                        currency={baseCurrency}
-                        signed
-                      />
-                    </div>
-                    {attr.totalDeltaPct !== null && (
-                      <div className="text-xs text-[var(--text-secondary)] tabular-nums mt-0.5">
-                        {attr.totalDeltaPct >= 0 ? '+' : ''}
-                        {attr.totalDeltaPct.toFixed(2)}%
-                      </div>
+                <div>
+                  <div
+                    className={cn(
+                      'text-lg font-semibold',
+                      attr.totalNetWorthDelta >= 0
+                        ? 'text-[var(--positive)]'
+                        : 'text-[var(--negative)]'
                     )}
+                  >
+                    <MoneyValue
+                      amount={attr.totalNetWorthDelta}
+                      currency={baseCurrency}
+                      signed
+                    />
                   </div>
-                  <AttributionBadges
-                    realGrowth={attr.realGrowth}
-                    fxImpact={attr.fxImpact}
-                    currency={baseCurrency}
-                  />
-                </>
+                  {attr.totalDeltaPct !== null && (
+                    <div className="text-xs text-[var(--text-secondary)] tabular-nums mt-0.5">
+                      {attr.totalDeltaPct >= 0 ? '+' : ''}
+                      {attr.totalDeltaPct.toFixed(2)}%
+                    </div>
+                  )}
+                </div>
               ) : (
                 <div className="text-xs text-[var(--text-muted)] py-3">
                   Log at least 2 snapshots to compare intervals
@@ -744,18 +735,16 @@ export function OverviewPage() {
               );
               const snapIdx = sortedSnapshots.findIndex((s) => s.id === selectedSnapshot.id);
               const prevSnap = snapIdx > 0 ? sortedSnapshots[snapIdx - 1] : null;
-              const snapAttribution = prevSnap
-                ? computeFxAttribution(
-                    prevSnap,
-                    selectedSnapshot,
-                    accounts,
-                    baseCurrency,
-                    fx.rates
-                  )
+              const prevSnapVal = prevSnap
+                ? computeSnapshotValuation(prevSnap, accounts, baseCurrency, fx.rates)
                 : null;
-              const perAccountById = new Map(
-                (snapAttribution?.perAccount ?? []).map((item) => [item.accountId, item])
-              );
+              const netWorthDelta = prevSnapVal
+                ? Number((snapVal.netWorth - prevSnapVal.netWorth).toFixed(2))
+                : null;
+              const netWorthDeltaPct =
+                prevSnapVal && Math.abs(prevSnapVal.netWorth) > 0.01 && netWorthDelta !== null
+                  ? (netWorthDelta / Math.abs(prevSnapVal.netWorth)) * 100
+                  : null;
 
               return (
                 <>
@@ -774,30 +763,31 @@ export function OverviewPage() {
                       )}
                     </div>
 
-                    {prevSnap && snapAttribution && (
+                    {prevSnap && netWorthDelta !== null && (
                       <div className="pt-2.5 border-t border-[var(--border-subtle)] flex flex-wrap items-center justify-between gap-2 text-xs">
                         <span className="text-[var(--text-muted)] tabular-nums">
-                          vs {prevSnap.date}:{' '}
-                          <strong
-                            className={cn(
-                              'font-mono-num',
-                              snapAttribution.totalNetWorthDelta >= 0
-                                ? 'text-[var(--positive)]'
-                                : 'text-[var(--negative)]'
-                            )}
-                          >
-                            <MoneyValue
-                              amount={snapAttribution.totalNetWorthDelta}
-                              currency={baseCurrency}
-                              signed
-                            />
-                          </strong>
+                          Change vs {prevSnap.date}
                         </span>
-                        <AttributionBadges
-                          realGrowth={snapAttribution.realGrowth}
-                          fxImpact={snapAttribution.fxImpact}
-                          currency={baseCurrency}
-                        />
+                        <span
+                          className={cn(
+                            'font-mono-num font-semibold',
+                            netWorthDelta >= 0
+                              ? 'text-[var(--positive)]'
+                              : 'text-[var(--negative)]'
+                          )}
+                        >
+                          <MoneyValue
+                            amount={netWorthDelta}
+                            currency={baseCurrency}
+                            signed
+                          />
+                          {netWorthDeltaPct !== null && !privacyBlur && (
+                            <span className="ml-1 text-[11px] font-normal text-[var(--text-secondary)]">
+                              ({netWorthDeltaPct >= 0 ? '+' : ''}
+                              {netWorthDeltaPct.toFixed(1)}%)
+                            </span>
+                          )}
+                        </span>
                       </div>
                     )}
                   </div>
@@ -841,7 +831,7 @@ export function OverviewPage() {
                     <span>{rates.UAH.toFixed(2)} UAH</span>
                   </div>
 
-                  {/* Account Breakdown with Per-Account Deltas */}
+                  {/* Account Breakdown with Native Balance Changes */}
                   <div className="space-y-1.5">
                     <div className="flex items-center justify-between text-xs">
                       <span className="font-medium text-[var(--text-secondary)]">
@@ -858,6 +848,13 @@ export function OverviewPage() {
                         .filter((a) => selectedSnapshot.balances[a.id] !== undefined)
                         .map((acc) => {
                           const bal = selectedSnapshot.balances[acc.id] ?? 0;
+                          const prevBal = prevSnap
+                            ? Number(prevSnap.balances[acc.id] ?? 0)
+                            : null;
+                          const nativeDelta =
+                            prevBal !== null ? Number((bal - prevBal).toFixed(2)) : null;
+                          const hasNativeChange =
+                            nativeDelta !== null && Math.abs(nativeDelta) >= 0.01;
                           const baseBal = convertCurrency(
                             bal,
                             acc.currency,
@@ -865,13 +862,6 @@ export function OverviewPage() {
                             rates,
                             fx.rates
                           );
-                          const accDelta = perAccountById.get(acc.id);
-                          const hasRealDelta =
-                            accDelta && Math.abs(accDelta.realGrowthBase) >= 1;
-                          const hasRateDelta =
-                            accDelta &&
-                            acc.currency !== baseCurrency &&
-                            Math.abs(accDelta.fxImpactBase) >= 1;
 
                           return (
                             <div
@@ -898,30 +888,23 @@ export function OverviewPage() {
                                 </div>
                               </div>
 
-                              {(hasRealDelta || hasRateDelta) && accDelta && (
-                                <div className="flex flex-wrap items-center justify-end gap-2 text-[10px] font-mono-num pt-0.5">
-                                  {hasRealDelta && (
-                                    <span className="px-1.5 py-0.5 rounded bg-emerald-500/12 text-[#10b981]">
-                                      Real{' '}
-                                      <MoneyValue
-                                        amount={accDelta.realGrowthBase}
-                                        currency={baseCurrency}
-                                        signed
-                                        compact
-                                      />
-                                    </span>
-                                  )}
-                                  {hasRateDelta && (
-                                    <span className="px-1.5 py-0.5 rounded bg-cyan-500/12 text-[#22d3ee]">
-                                      Rates{' '}
-                                      <MoneyValue
-                                        amount={accDelta.fxImpactBase}
-                                        currency={baseCurrency}
-                                        signed
-                                        compact
-                                      />
-                                    </span>
-                                  )}
+                              {hasNativeChange && nativeDelta !== null && (
+                                <div className="flex items-center justify-end text-[10px] font-mono-num pt-0.5">
+                                  <span
+                                    className={cn(
+                                      'px-1.5 py-0.5 rounded',
+                                      nativeDelta > 0
+                                        ? 'bg-emerald-500/12 text-[#10b981]'
+                                        : 'bg-rose-500/12 text-[var(--negative)]'
+                                    )}
+                                  >
+                                    <MoneyValue
+                                      amount={nativeDelta}
+                                      currency={acc.currency}
+                                      signed
+                                      compact={Math.abs(nativeDelta) >= 100000}
+                                    />
+                                  </span>
                                 </div>
                               )}
                             </div>

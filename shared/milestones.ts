@@ -129,11 +129,11 @@ export function computeDeterministicMilestoneAnalysis(params: {
   const insights: string[] = [];
   if (sortedSnaps.length < 2) {
     insights.push(
-      'Log at least two snapshots across different dates to unlock historical real-savings velocity projections.'
+      'Log at least two snapshots across different dates to unlock historical monthly growth projections.'
     );
   } else {
     insights.push(
-      `Average real savings velocity (excluding FX swings): ${formatMoney(monthlyRealVelocityBase, baseCurrency, { signed: true })} / month.`
+      `Average monthly growth pace: ${formatMoney(monthlyRealVelocityBase, baseCurrency, { signed: true })} / month.`
     );
   }
 
@@ -144,14 +144,14 @@ export function computeDeterministicMilestoneAnalysis(params: {
       );
     } else {
       insights.push(
-        `Next milestone "${nextGoal.title}" has ${formatMoney(nextGoal.remainingInMilestoneCurrency, nextGoal.currency)} remaining; positive monthly savings are needed to project an ETA.`
+        `Next milestone "${nextGoal.title}" has ${formatMoney(nextGoal.remainingInMilestoneCurrency, nextGoal.currency)} remaining; positive monthly growth is needed to project an ETA.`
       );
     }
     if (nextGoal.requiredMonthlyInBase !== null) {
       insights.push(
         nextGoal.onTrackForTargetDate
           ? `You are ahead of the ${formatMoney(nextGoal.requiredMonthlyInBase, baseCurrency)}/mo pace needed for "${nextGoal.title}"'s target deadline.`
-          : `Hitting "${nextGoal.title}" on schedule requires ${formatMoney(nextGoal.requiredMonthlyInBase, baseCurrency)}/mo in real savings.`
+          : `Hitting "${nextGoal.title}" on schedule requires ${formatMoney(nextGoal.requiredMonthlyInBase, baseCurrency)}/mo in monthly growth.`
       );
     }
   } else if (orderedMilestones.length > 0) {
@@ -166,7 +166,7 @@ export function computeDeterministicMilestoneAnalysis(params: {
 
   const summary = nextGoal
     ? nextGoal.projectedDate
-      ? `At your real savings rate of ${formatMoney(monthlyRealVelocityBase, baseCurrency)}/mo, you are projected to reach "${nextGoal.title}" by ${nextGoal.projectedDate}.`
+      ? `At your current pace of ${formatMoney(monthlyRealVelocityBase, baseCurrency)}/mo, you are projected to reach "${nextGoal.title}" by ${nextGoal.projectedDate}.`
       : `Current Net Worth stands at ${formatMoney(currentNetWorthBase, baseCurrency)} (${nextGoal.currentProgressPct}% toward "${nextGoal.title}").`
     : `Current Net Worth is ${formatMoney(currentNetWorthBase, baseCurrency)} with ${orderedMilestones.filter((m) => m.isAccomplished).length} accomplished milestone(s).`;
 

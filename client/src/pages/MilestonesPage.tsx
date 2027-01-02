@@ -186,7 +186,7 @@ export function MilestonesPage() {
         <div>
           <h1 className="text-xl font-semibold tracking-tight">Wealth Milestones</h1>
           <p className="text-xs text-[var(--text-secondary)] mt-0.5">
-            Live real-savings ETAs · Required monthly pace · Reorderable wealth targets
+            Live ETAs · Required monthly pace · Reorderable wealth targets
           </p>
         </div>
 
@@ -213,7 +213,7 @@ export function MilestonesPage() {
         </div>
       </div>
 
-      {/* Live Trailing Real Velocity Banner */}
+      {/* Live Trailing Monthly Growth Banner */}
       {snapshots.length >= 2 && (
         <Card className="p-4 flex flex-wrap items-center justify-between gap-3 text-xs">
           <div className="flex items-center gap-2.5">
@@ -222,10 +222,10 @@ export function MilestonesPage() {
             </div>
             <div>
               <div className="font-semibold text-[var(--text-primary)]">
-                Average Monthly Savings Pace
+                Average Monthly Growth Pace
               </div>
               <div className="text-[11px] text-[var(--text-muted)]">
-                Based on your real account growth (ignoring temporary currency-rate swings)
+                Based on your historical snapshot progress
               </div>
             </div>
           </div>

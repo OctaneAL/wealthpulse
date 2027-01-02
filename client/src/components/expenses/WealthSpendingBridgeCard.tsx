@@ -90,17 +90,17 @@ export function WealthSpendingBridgeCard({
           <Badge tone="neutral">4-Way Bridge</Badge>
           {bridge.available && (
             <span className="text-xs text-[var(--text-secondary)] tabular-nums">
-              Real Wealth Growth:{' '}
+              Net Worth Growth:{' '}
               <strong
                 className={cn(
                   'font-mono-num',
-                  bridge.realNetWorthGrowthBase >= 0
+                  bridge.totalNetWorthDeltaBase >= 0
                     ? 'text-[var(--positive)]'
                     : 'text-[var(--negative)]'
                 )}
               >
                 <MoneyValue
-                  amount={bridge.realNetWorthGrowthBase}
+                  amount={bridge.totalNetWorthDeltaBase}
                   currency={baseCurrency}
                   signed
                 />

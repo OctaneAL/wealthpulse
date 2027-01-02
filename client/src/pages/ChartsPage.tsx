@@ -6,6 +6,7 @@ import {
   Bar,
   BarChart,
   CartesianGrid,
+  Cell,
   ComposedChart,
   Line,
   ReferenceDot,
@@ -189,30 +190,85 @@ export function ChartsPage() {
     [accounts, baseCurrency, fx.rates, sortedSnapshots, todayWarsaw]
   );
 
-  const monthlyVelocity = useMemo(
-    () => filterMonthlyVelocityForRange(allMonthlyVelocity, sortedSnapshots, range),
-    [allMonthlyVelocity, range, sortedSnapshots]
-  );
+  const monthlyVelocity = useMemo(() => {
+    const filtered = filterMonthlyVelocityForRange(
+      allMonthlyVelocity,
+      sortedSnapshots,
+      range
+    );
+    const indexByMonth = new Map(
+      allMonthlyVelocity.map((pt, idx) => [pt.month, idx])
+    );
+
+    return filtered.map((pt) => {
+      const fullIdx = indexByMonth.get(pt.month) ?? 0;
+      const completedWindow: number[] = [];
+      for (let j = fullIdx; j >= 0 && completedWindow.length < 3; j--) {
+        const candidate = allMonthlyVelocity[j];
+        if (!candidate.isPartialMonth) {
+          completedWindow.push(candidate.totalDelta);
+        }
+      }
+      const rolling3mTotalAvg =
+        completedWindow.length > 0
+          ? Number(
+              (
+                completedWindow.reduce((sum, v) => sum + v, 0) /
+                completedWindow.length
+              ).toFixed(2)
+            )
+          : pt.totalDelta;
+
+      return {
+        ...pt,
+        rolling3mTotalAvg,
+      };
+    });
+  }, [allMonthlyVelocity, range, sortedSnapshots]);
 
   const waterfallAccounts = useMemo(
     () =>
       rangeAttribution.perAccount
-        .filter(
-          (a) =>
-            Math.abs(a.totalDeltaBase) > 0.01 ||
-            Math.abs(a.realGrowthBase) > 0.01 ||
-            Math.abs(a.fxImpactBase) > 0.01
-        )
+        .filter((a) => Math.abs(a.totalDeltaBase) > 0.01)
         .slice(0, 10),
     [rangeAttribution.perAccount]
   );
 
-  const hasAnyExchangeRateImpact = useMemo(
-    () =>
-      Math.abs(rangeAttribution.cumulativeFxImpact) >= 1 ||
-      waterfallAccounts.some((a) => Math.abs(a.fxImpactBase) >= 1),
-    [rangeAttribution.cumulativeFxImpact, waterfallAccounts]
-  );
+  const rangeSummaryMetrics = useMemo(() => {
+    const histPts = timelineData.filter((pt) => !pt.isForecast);
+    const startPt = histPts[0] ?? null;
+    const endPt = histPts[histPts.length - 1] ?? null;
+    const hasInterval = histPts.length >= 2 && startPt && endPt;
+
+    const startLiquid = startPt?.liquid ?? 0;
+    const endLiquid = endPt?.liquid ?? 0;
+    const startInvestment = startPt?.investment ?? 0;
+    const endInvestment = endPt?.investment ?? 0;
+
+    const liquidDelta = hasInterval
+      ? Number((endLiquid - startLiquid).toFixed(2))
+      : 0;
+    const investmentDelta = hasInterval
+      ? Number((endInvestment - startInvestment).toFixed(2))
+      : 0;
+    const monthlyNetWorthPace =
+      rangeAttribution.spanDays > 0
+        ? Number(
+            (
+              (rangeAttribution.totalNetWorthDelta / rangeAttribution.spanDays) *
+              30.4375
+            ).toFixed(2)
+          )
+        : 0;
+
+    return {
+      liquidCurrent: endLiquid,
+      liquidDelta,
+      investmentCurrent: endInvestment,
+      investmentDelta,
+      monthlyNetWorthPace,
+    };
+  }, [rangeAttribution.spanDays, rangeAttribution.totalNetWorthDelta, timelineData]);
 
   const toggleSeries = (key: keyof typeof visibleSeries) => {
     setVisibleSeries((prev) => {
@@ -314,75 +370,91 @@ export function ChartsPage() {
 
         <Card className="p-4 space-y-1.5">
           <div className="flex items-center justify-between gap-2 text-xs text-[var(--text-secondary)]">
-            <span>Real Savings &amp; Gains</span>
+            <span>Monthly Growth Pace</span>
           </div>
           <div
             className={cn(
               'text-lg font-bold font-mono-num tracking-tight',
-              rangeAttribution.cumulativeRealGrowth > 0
-                ? 'text-[#10b981]'
-                : rangeAttribution.cumulativeRealGrowth < 0
-                  ? 'text-[var(--negative)]'
-                  : 'text-[var(--text-primary)]'
-            )}
-          >
-            <MoneyValue
-              amount={rangeAttribution.cumulativeRealGrowth}
-              currency={baseCurrency}
-              signed
-            />
-          </div>
-          <div className="text-[11px] text-[var(--text-muted)]">
-            Money you actually saved or earned
-          </div>
-        </Card>
-
-        <Card className="p-4 space-y-1.5">
-          <div className="flex items-center justify-between gap-2 text-xs text-[var(--text-secondary)]">
-            <span>Exchange Rate Effect</span>
-          </div>
-          <div
-            className={cn(
-              'text-lg font-bold font-mono-num tracking-tight',
-              Math.abs(rangeAttribution.cumulativeFxImpact) < 1
-                ? 'text-[var(--text-secondary)]'
-                : 'text-[#22d3ee]'
-            )}
-          >
-            <MoneyValue
-              amount={rangeAttribution.cumulativeFxImpact}
-              currency={baseCurrency}
-              signed
-            />
-          </div>
-          <div className="text-[11px] text-[var(--text-muted)]">
-            From USD / EUR / UAH rate moves
-          </div>
-        </Card>
-
-        <Card className="p-4 space-y-1.5">
-          <div className="flex items-center justify-between gap-2 text-xs text-[var(--text-secondary)]">
-            <span>Monthly Savings Pace</span>
-          </div>
-          <div
-            className={cn(
-              'text-lg font-bold font-mono-num tracking-tight',
-              rangeAttribution.monthlyRealVelocity > 0
+              rangeSummaryMetrics.monthlyNetWorthPace > 0
                 ? 'text-[var(--text-primary)]'
-                : rangeAttribution.monthlyRealVelocity < 0
+                : rangeSummaryMetrics.monthlyNetWorthPace < 0
                   ? 'text-[var(--negative)]'
                   : 'text-[var(--text-secondary)]'
             )}
           >
             <MoneyValue
-              amount={rangeAttribution.monthlyRealVelocity}
+              amount={rangeSummaryMetrics.monthlyNetWorthPace}
               currency={baseCurrency}
               signed
             />
             <span className="text-xs font-normal text-[var(--text-muted)]">/mo</span>
           </div>
           <div className="text-[11px] text-[var(--text-muted)]">
-            Average real monthly gain over {range}
+            Average monthly net worth change over {range}
+          </div>
+        </Card>
+
+        <Card className="p-4 space-y-1.5">
+          <div className="flex items-center justify-between gap-2 text-xs text-[var(--text-secondary)]">
+            <span className="inline-flex items-center gap-1.5">
+              <span className="w-2 h-2 rounded-full bg-[#38bdf8]" />
+              <span>Liquid Change ({range})</span>
+            </span>
+          </div>
+          <div
+            className={cn(
+              'text-lg font-bold font-mono-num tracking-tight',
+              rangeSummaryMetrics.liquidDelta > 0
+                ? 'text-[#38bdf8]'
+                : rangeSummaryMetrics.liquidDelta < 0
+                  ? 'text-[var(--negative)]'
+                  : 'text-[var(--text-primary)]'
+            )}
+          >
+            <MoneyValue
+              amount={rangeSummaryMetrics.liquidDelta}
+              currency={baseCurrency}
+              signed
+            />
+          </div>
+          <div className="text-[11px] text-[var(--text-muted)] tabular-nums">
+            Now:{' '}
+            <MoneyValue
+              amount={rangeSummaryMetrics.liquidCurrent}
+              currency={baseCurrency}
+            />
+          </div>
+        </Card>
+
+        <Card className="p-4 space-y-1.5">
+          <div className="flex items-center justify-between gap-2 text-xs text-[var(--text-secondary)]">
+            <span className="inline-flex items-center gap-1.5">
+              <span className="w-2 h-2 rounded-full bg-[#fbbf24]" />
+              <span>Investments Change ({range})</span>
+            </span>
+          </div>
+          <div
+            className={cn(
+              'text-lg font-bold font-mono-num tracking-tight',
+              rangeSummaryMetrics.investmentDelta > 0
+                ? 'text-[#fbbf24]'
+                : rangeSummaryMetrics.investmentDelta < 0
+                  ? 'text-[var(--negative)]'
+                  : 'text-[var(--text-primary)]'
+            )}
+          >
+            <MoneyValue
+              amount={rangeSummaryMetrics.investmentDelta}
+              currency={baseCurrency}
+              signed
+            />
+          </div>
+          <div className="text-[11px] text-[var(--text-muted)] tabular-nums">
+            Now:{' '}
+            <MoneyValue
+              amount={rangeSummaryMetrics.investmentCurrent}
+              currency={baseCurrency}
+            />
           </div>
         </Card>
       </div>
@@ -696,21 +768,15 @@ export function ChartsPage() {
               <span>Monthly Net Worth Growth ({range})</span>
             </h2>
             <p className="text-xs text-[var(--text-secondary)] mt-0.5">
-              Monthly savings &amp; gains alongside 3-month rolling average
+              Month-by-month net worth change alongside 3-month rolling average
             </p>
           </div>
 
           <div className="flex items-center gap-3 text-xs text-[var(--text-secondary)]">
             <span className="inline-flex items-center gap-1.5">
               <span className="w-2.5 h-2.5 rounded-xs bg-[#10b981]" />
-              Real Savings
+              Monthly Change
             </span>
-            {hasAnyExchangeRateImpact && (
-              <span className="inline-flex items-center gap-1.5">
-                <span className="w-2.5 h-2.5 rounded-xs bg-[#22d3ee]" />
-                Exchange Rates
-              </span>
-            )}
             <span className="inline-flex items-center gap-1.5">
               <span className="w-3 h-0.5 bg-[#fbbf24]" />
               3M Average
@@ -727,7 +793,6 @@ export function ChartsPage() {
             <ResponsiveContainer width="100%" height="100%">
               <ComposedChart
                 data={monthlyVelocity}
-                stackOffset="sign"
                 margin={{ top: 10, right: 16, left: 6, bottom: 4 }}
               >
                 <CartesianGrid stroke="var(--chart-grid)" strokeDasharray="3 3" vertical={false} />
@@ -752,35 +817,32 @@ export function ChartsPage() {
                     if (!active || !payload || payload.length === 0) return null;
                     const row = payload[0].payload as (typeof monthlyVelocity)[number];
                     return (
-                      <div className="wp-card p-3 text-xs space-y-1.5 shadow-xl min-w-[205px]">
+                      <div className="wp-card p-3 text-xs space-y-1.5 shadow-xl min-w-[195px]">
                         <div className="flex items-center justify-between gap-2 pb-1 border-b border-[var(--border-subtle)]">
                           <span className="font-semibold">{row.monthLabel}</span>
                           {row.isPartialMonth && <Badge tone="amber">In Progress</Badge>}
                         </div>
                         <div className="flex justify-between gap-4">
-                          <span className="text-[var(--text-secondary)]">Total Change</span>
-                          <span className="font-mono-num font-semibold">
+                          <span className="text-[var(--text-secondary)]">Net Worth Change</span>
+                          <span
+                            className={cn(
+                              'font-mono-num font-semibold',
+                              row.totalDelta >= 0
+                                ? 'text-[#10b981]'
+                                : 'text-[var(--negative)]'
+                            )}
+                          >
                             <MoneyValue amount={row.totalDelta} currency={baseCurrency} signed />
                           </span>
                         </div>
-                        <div className="flex justify-between gap-4">
-                          <span className="text-[var(--text-secondary)]">Real Savings</span>
-                          <span className="font-mono-num text-[#10b981]">
-                            <MoneyValue amount={row.realGrowth} currency={baseCurrency} signed />
-                          </span>
-                        </div>
-                        {Math.abs(row.fxImpact) >= 1 && (
-                          <div className="flex justify-between gap-4">
-                            <span className="text-[var(--text-secondary)]">Exchange Rates</span>
-                            <span className="font-mono-num text-[#22d3ee]">
-                              <MoneyValue amount={row.fxImpact} currency={baseCurrency} signed />
-                            </span>
-                          </div>
-                        )}
                         <div className="flex justify-between gap-4 pt-1 border-t border-[var(--border-subtle)]">
                           <span className="text-[var(--text-secondary)]">3M Average</span>
                           <span className="font-mono-num text-[#fbbf24]">
-                            <MoneyValue amount={row.rolling3mAvg} currency={baseCurrency} signed />
+                            <MoneyValue
+                              amount={row.rolling3mTotalAvg}
+                              currency={baseCurrency}
+                              signed
+                            />
                           </span>
                         </div>
                       </div>
@@ -788,24 +850,21 @@ export function ChartsPage() {
                   }}
                 />
                 <Bar
-                  dataKey="realGrowth"
-                  stackId="velocity"
-                  fill="#10b981"
+                  dataKey="totalDelta"
                   radius={[3, 3, 0, 0]}
                   maxBarSize={38}
                   isAnimationActive={false}
-                />
-                <Bar
-                  dataKey="fxImpact"
-                  stackId="velocity"
-                  fill="#22d3ee"
-                  radius={[3, 3, 0, 0]}
-                  maxBarSize={38}
-                  isAnimationActive={false}
-                />
+                >
+                  {monthlyVelocity.map((entry) => (
+                    <Cell
+                      key={entry.month}
+                      fill={entry.totalDelta >= 0 ? '#10b981' : '#ef4444'}
+                    />
+                  ))}
+                </Bar>
                 <Line
                   type="monotone"
-                  dataKey="rolling3mAvg"
+                  dataKey="rolling3mTotalAvg"
                   stroke="#fbbf24"
                   strokeWidth={2}
                   dot={{ r: 3, fill: '#fbbf24' }}
@@ -826,21 +885,19 @@ export function ChartsPage() {
               <span>Account Growth Breakdown ({range})</span>
             </h2>
             <p className="text-xs text-[var(--text-secondary)] mt-0.5">
-              How much each account contributed to your wealth change
+              How much each account changed over {range}
             </p>
           </div>
 
           <div className="flex items-center gap-3 text-xs text-[var(--text-secondary)]">
             <span className="inline-flex items-center gap-1.5">
               <span className="w-2.5 h-2.5 rounded-xs bg-[#10b981]" />
-              Real Growth
+              Increase
             </span>
-            {hasAnyExchangeRateImpact && (
-              <span className="inline-flex items-center gap-1.5">
-                <span className="w-2.5 h-2.5 rounded-xs bg-[#22d3ee]" />
-                Exchange Rates
-              </span>
-            )}
+            <span className="inline-flex items-center gap-1.5">
+              <span className="w-2.5 h-2.5 rounded-xs bg-[#ef4444]" />
+              Decrease
+            </span>
           </div>
         </div>
 
@@ -858,7 +915,6 @@ export function ChartsPage() {
                 <BarChart
                   data={waterfallAccounts}
                   layout="vertical"
-                  stackOffset="sign"
                   margin={{ top: 6, right: 16, left: 6, bottom: 6 }}
                 >
                   <CartesianGrid
@@ -889,8 +945,11 @@ export function ChartsPage() {
                     content={({ active, payload }) => {
                       if (!active || !payload || payload.length === 0) return null;
                       const acc = payload[0].payload as RangeAccountAttributionItem;
+                      const nativeDelta = Number(
+                        (acc.endBalanceNative - acc.startBalanceNative).toFixed(2)
+                      );
                       return (
-                        <div className="wp-card p-3 text-xs shadow-xl space-y-1.5 min-w-[215px]">
+                        <div className="wp-card p-3 text-xs shadow-xl space-y-1.5 min-w-[205px]">
                           <div className="flex items-center justify-between gap-2 pb-1 border-b border-[var(--border-subtle)]">
                             <span className="inline-flex items-center gap-1.5 font-semibold">
                               <span
@@ -904,8 +963,15 @@ export function ChartsPage() {
                             </span>
                           </div>
                           <div className="flex justify-between gap-4">
-                            <span className="text-[var(--text-secondary)]">Total Change</span>
-                            <span className="font-mono-num font-semibold">
+                            <span className="text-[var(--text-secondary)]">Change ({baseCurrency})</span>
+                            <span
+                              className={cn(
+                                'font-mono-num font-semibold',
+                                acc.totalDeltaBase >= 0
+                                  ? 'text-[#10b981]'
+                                  : 'text-[var(--negative)]'
+                              )}
+                            >
                               <MoneyValue
                                 amount={acc.totalDeltaBase}
                                 currency={baseCurrency}
@@ -913,28 +979,21 @@ export function ChartsPage() {
                               />
                             </span>
                           </div>
-                          <div className="flex justify-between gap-4">
-                            <span className="text-[var(--text-secondary)]">Real Growth</span>
-                            <span className="font-mono-num text-[#10b981]">
-                              <MoneyValue
-                                amount={acc.realGrowthBase}
-                                currency={baseCurrency}
-                                signed
-                              />
-                            </span>
-                          </div>
-                          {Math.abs(acc.fxImpactBase) >= 1 && (
-                            <div className="flex justify-between gap-4">
-                              <span className="text-[var(--text-secondary)]">Exchange Rates</span>
-                              <span className="font-mono-num text-[#22d3ee]">
-                                <MoneyValue
-                                  amount={acc.fxImpactBase}
-                                  currency={baseCurrency}
-                                  signed
-                                />
-                              </span>
-                            </div>
-                          )}
+                          {acc.currency !== baseCurrency &&
+                            Math.abs(nativeDelta) >= 0.01 && (
+                              <div className="flex justify-between gap-4">
+                                <span className="text-[var(--text-secondary)]">
+                                  Change ({acc.currency})
+                                </span>
+                                <span className="font-mono-num text-[var(--text-primary)]">
+                                  <MoneyValue
+                                    amount={nativeDelta}
+                                    currency={acc.currency}
+                                    signed
+                                  />
+                                </span>
+                              </div>
+                            )}
                           <div className="flex justify-between gap-4 pt-1 border-t border-[var(--border-subtle)] text-[11px]">
                             <span className="text-[var(--text-muted)]">Current Balance</span>
                             <span className="font-mono-num text-[var(--text-secondary)]">
@@ -949,89 +1008,78 @@ export function ChartsPage() {
                     }}
                   />
                   <Bar
-                    dataKey="realGrowthBase"
-                    stackId="acctAttr"
-                    fill="#10b981"
+                    dataKey="totalDeltaBase"
                     radius={[0, 3, 3, 0]}
                     maxBarSize={20}
                     isAnimationActive={false}
-                  />
-                  <Bar
-                    dataKey="fxImpactBase"
-                    stackId="acctAttr"
-                    fill="#22d3ee"
-                    radius={[0, 3, 3, 0]}
-                    maxBarSize={20}
-                    isAnimationActive={false}
-                  />
+                  >
+                    {waterfallAccounts.map((entry) => (
+                      <Cell
+                        key={entry.accountId}
+                        fill={entry.totalDeltaBase >= 0 ? '#10b981' : '#ef4444'}
+                      />
+                    ))}
+                  </Bar>
                 </BarChart>
               </ResponsiveContainer>
             </div>
 
             <div className="lg:col-span-2 space-y-2 max-h-[380px] overflow-y-auto pr-1">
-              {rangeAttribution.perAccount.map((acc) => (
-                <div
-                  key={acc.accountId}
-                  className="wp-panel px-3 py-2.5 space-y-1.5 text-xs"
-                >
-                  <div className="flex items-center justify-between gap-2">
-                    <div className="flex items-center gap-2 min-w-0">
+              {rangeAttribution.perAccount.map((acc) => {
+                const nativeDelta = Number(
+                  (acc.endBalanceNative - acc.startBalanceNative).toFixed(2)
+                );
+                return (
+                  <div
+                    key={acc.accountId}
+                    className="wp-panel px-3 py-2.5 space-y-1.5 text-xs"
+                  >
+                    <div className="flex items-center justify-between gap-2">
+                      <div className="flex items-center gap-2 min-w-0">
+                        <span
+                          className="w-2.5 h-2.5 rounded-full shrink-0"
+                          style={{ backgroundColor: acc.color }}
+                        />
+                        <span className="font-semibold truncate">{acc.accountName}</span>
+                        <PillarBadge pillar={acc.pillar} />
+                      </div>
                       <span
-                        className="w-2.5 h-2.5 rounded-full shrink-0"
-                        style={{ backgroundColor: acc.color }}
-                      />
-                      <span className="font-semibold truncate">{acc.accountName}</span>
-                      <PillarBadge pillar={acc.pillar} />
+                        className={cn(
+                          'font-mono-num font-semibold shrink-0',
+                          acc.totalDeltaBase > 0
+                            ? 'text-[var(--positive)]'
+                            : acc.totalDeltaBase < 0
+                              ? 'text-[var(--negative)]'
+                              : 'text-[var(--text-secondary)]'
+                        )}
+                      >
+                        <MoneyValue
+                          amount={acc.totalDeltaBase}
+                          currency={baseCurrency}
+                          signed
+                        />
+                      </span>
                     </div>
-                    <span
-                      className={cn(
-                        'font-mono-num font-semibold shrink-0',
-                        acc.totalDeltaBase > 0
-                          ? 'text-[var(--positive)]'
-                          : acc.totalDeltaBase < 0
-                            ? 'text-[var(--negative)]'
-                            : 'text-[var(--text-secondary)]'
-                      )}
-                    >
-                      <MoneyValue
-                        amount={acc.totalDeltaBase}
-                        currency={baseCurrency}
-                        signed
-                      />
-                    </span>
-                  </div>
 
-                  <div className="flex flex-wrap items-center justify-between gap-2 text-[11px] text-[var(--text-muted)] tabular-nums">
-                    <span>
-                      <MoneyValue amount={acc.endBalanceNative} currency={acc.currency} />
-                    </span>
-                    <div className="flex items-center gap-2.5">
-                      {Math.abs(acc.realGrowthBase) >= 1 && (
-                        <span className="text-[#10b981]">
-                          Real:{' '}
-                          <MoneyValue
-                            amount={acc.realGrowthBase}
-                            currency={baseCurrency}
-                            signed
-                            compact
-                          />
-                        </span>
-                      )}
-                      {Math.abs(acc.fxImpactBase) >= 1 && (
-                        <span className="text-[#22d3ee]">
-                          Rates:{' '}
-                          <MoneyValue
-                            amount={acc.fxImpactBase}
-                            currency={baseCurrency}
-                            signed
-                            compact
-                          />
-                        </span>
-                      )}
+                    <div className="flex flex-wrap items-center justify-between gap-2 text-[11px] text-[var(--text-muted)] tabular-nums">
+                      <span>
+                        Now:{' '}
+                        <MoneyValue amount={acc.endBalanceNative} currency={acc.currency} />
+                      </span>
+                      {acc.currency !== baseCurrency &&
+                        Math.abs(nativeDelta) >= 0.01 && (
+                          <span>
+                            <MoneyValue
+                              amount={nativeDelta}
+                              currency={acc.currency}
+                              signed
+                            />
+                          </span>
+                        )}
                     </div>
                   </div>
-                </div>
-              ))}
+                );
+              })}
             </div>
           </div>
         )}
